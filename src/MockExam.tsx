@@ -6,6 +6,11 @@ import { Bookmark } from "lucide-react";
 import { Loader } from "./components/Loader";
 import icon from "../icon.png";
 import { withViewTransition } from "./utils/viewTransition";
+import {
+  loadActiveTos,
+  validateQuestionClassification,
+  type QuestionClassification,
+} from "./services/tosService";
 
 export type Option = { letter: string; text: string; correct: boolean };
 export type Question = {
@@ -14,7 +19,23 @@ export type Question = {
   stem: string;
   options: Option[];
   explanation?: string;
+  classification?: QuestionClassification;
 };
+
+function isMissingTosColumnError(error: any): boolean {
+  const message = `${error?.message || ""} ${error?.details || ""}`;
+  return (
+    error?.code === "PGRST204" &&
+    /tos_(version|snapshot)/.test(message)
+  );
+}
+
+function omitTosColumns<T extends Record<string, unknown>>(payload: T): T {
+  const fallback = { ...payload };
+  delete fallback.tos_version;
+  delete fallback.tos_snapshot;
+  return fallback;
+}
 
 // item parser
 export function parseExamMetadata(
@@ -52,6 +73,7 @@ export function parseQuestions(raw: string): Question[] {
   const questionReNew = /^Q\.\s+(.+)$/i;
   const optionReNew = /^(\*?)O\.\s+(.+)$/i;
   const explanationRe = /^Y:\s+(.+)$/i;
+  const classificationRe = /^C:\s*(.+)$/i;
   const examCodeRe = /^[A-Z]{2,6}_[A-Z0-9]+(_\d{1,3})?$/i;
 
   let questionCounter = 1;
@@ -62,6 +84,7 @@ export function parseQuestions(raw: string): Question[] {
     const qMatchNew = line.match(questionReNew);
     const oMatchNew = line.match(optionReNew);
     const yMatch = line.match(explanationRe);
+    const classificationMatch = line.match(classificationRe);
 
     if (qMatchNew) {
       if (current && current.stem && current.options.length > 0)
@@ -89,6 +112,13 @@ export function parseQuestions(raw: string): Question[] {
       });
     } else if (yMatch && current) {
       current.explanation = yMatch[1].trim();
+    } else if (classificationMatch && current && current.options.length > 0) {
+      try {
+        const classification = JSON.parse(classificationMatch[1]) as QuestionClassification;
+        current.classification = classification;
+      } catch {
+        // Invalid classification metadata is left absent so legacy questions remain usable.
+      }
     } else if (
       current &&
       !qMatchNew &&
@@ -172,11 +202,37 @@ export default function MockExam({ isRestDay }: { isRestDay: boolean }) {
   const [isLateTaker, setIsLateTaker] = useState(false);
   const isSubmittingRef = useRef(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const tosVersionRef = useRef<string | null>(null);
+  const tosSnapshotRef = useRef<Record<string, unknown> | null>(null);
 
   useEffect(() => {
     async function loadExam() {
       if (!examId || !user?.id) return;
       try {
+        const tosResult = await loadActiveTos(import.meta.env.BASE_URL);
+        const activeTos = tosResult.ok ? tosResult.taxonomy : null;
+        if (tosResult.ok) {
+          tosResult.warnings.forEach((warning) => console.warn(warning));
+        } else {
+          console.warn(`TOS unavailable: ${tosResult.error}`);
+        }
+        const tosVersion = activeTos?.metadata.version;
+        const tosSnapshot = activeTos
+          ? {
+              tos_version: activeTos.metadata.version,
+              subjects: activeTos.subjects.map((subject) => ({
+                id: subject.id,
+                topics: subject.topics.map((topic) => ({
+                  id: topic.id,
+                  subtopics: topic.subtopics.map((subtopic) => subtopic.id),
+                })),
+                competencies: subject.competencies.map((competency) => competency.id),
+              })),
+            }
+          : null;
+        tosVersionRef.current = tosVersion ?? null;
+        tosSnapshotRef.current = tosSnapshot;
+
         // First check if user has already submitted this exam
         const { data: existingResult, error: existingResultError } =
           await supabase
@@ -213,6 +269,21 @@ export default function MockExam({ isRestDay }: { isRestDay: boolean }) {
 
         const metadata = parseExamMetadata(data.file_content);
         const parsed = parseQuestions(data.file_content);
+        if (activeTos) {
+          parsed.forEach((question) => {
+            if (question.classification) {
+              const errors = validateQuestionClassification(
+                activeTos,
+                question.classification,
+              );
+              if (errors.length > 0) {
+                console.warn(
+                  `Question ${question.number}: ${errors.join("; ")}`,
+                );
+              }
+            }
+          });
+        }
 
         const standardDurationSeconds =
           (data.duration_minutes || metadata?.durationSeconds || 60) * 60;
@@ -254,6 +325,19 @@ export default function MockExam({ isRestDay }: { isRestDay: boolean }) {
             .eq("exam_id", examId)
             .single();
 
+          const hasSavedAttempt =
+            (Array.isArray(localState?.questions) && localState.questions.length > 0) ||
+            (Array.isArray(remoteSession?.state?.questions) && remoteSession.state.questions.length > 0);
+          if (
+            !activeTos &&
+            !hasSavedAttempt &&
+            parsed.some((question) => question.classification)
+          ) {
+            throw new Error(
+              "This exam uses TOS classifications, but no active TOS configuration is available. Please contact an administrator before starting this exam.",
+            );
+          }
+
           let bestState: any = null;
 
           // For practice exams, abandoned sessions still auto-submit based on their personal timer
@@ -284,6 +368,18 @@ export default function MockExam({ isRestDay }: { isRestDay: boolean }) {
             // Auto-submit abandoned sessions for standard exams
             if (remoteSession && remoteSession.state) {
               const abandonedState = remoteSession.state;
+              if (
+                typeof abandonedState.tos_version === "string" &&
+                abandonedState.tos_version.length > 0
+              ) {
+                tosVersionRef.current = abandonedState.tos_version;
+              }
+              if (
+                abandonedState.tos_snapshot &&
+                typeof abandonedState.tos_snapshot === "object"
+              ) {
+                tosSnapshotRef.current = abandonedState.tos_snapshot;
+              }
               const abandonedQuestions = abandonedState.questions || [];
               const abandonedAnswers = abandonedState.answers || {};
               const abandonedElapsed =
@@ -323,17 +419,29 @@ export default function MockExam({ isRestDay }: { isRestDay: boolean }) {
                   .maybeSingle();
 
                 if (existingResult) {
-                  await supabase
+                  const payload = {
+                    score,
+                    correct_count: correctCount,
+                    answers: originalIndexedAnswers,
+                    time_taken: abandonedElapsed,
+                    tos_version: tosVersionRef.current,
+                    tos_snapshot: tosSnapshotRef.current,
+                  };
+                  const firstUpdate = await supabase
                     .from("exam_results")
-                    .update({
-                      score,
-                      correct_count: correctCount,
-                      answers: originalIndexedAnswers,
-                      time_taken: abandonedElapsed,
-                    })
+                    .update(payload)
                     .eq("id", existingResult.id);
+                  if (isMissingTosColumnError(firstUpdate.error)) {
+                    const fallbackUpdate = await supabase
+                      .from("exam_results")
+                      .update(omitTosColumns(payload))
+                      .eq("id", existingResult.id);
+                    if (fallbackUpdate.error) throw fallbackUpdate.error;
+                  } else if (firstUpdate.error) {
+                    throw firstUpdate.error;
+                  }
                 } else {
-                  await supabase.from("exam_results").insert({
+                  const payload = {
                     user_id: user?.id,
                     user_name: userName,
                     exam_id: examId,
@@ -342,7 +450,20 @@ export default function MockExam({ isRestDay }: { isRestDay: boolean }) {
                     total_count: abandonedQuestions.length,
                     answers: originalIndexedAnswers,
                     time_taken: abandonedElapsed,
-                  });
+                    tos_version: tosVersionRef.current,
+                    tos_snapshot: tosSnapshotRef.current,
+                  };
+                  const firstInsert = await supabase
+                    .from("exam_results")
+                    .insert(payload);
+                  if (isMissingTosColumnError(firstInsert.error)) {
+                    const fallbackInsert = await supabase
+                      .from("exam_results")
+                      .insert(omitTosColumns(payload));
+                    if (fallbackInsert.error) throw fallbackInsert.error;
+                  } else if (firstInsert.error) {
+                    throw firstInsert.error;
+                  }
                 }
 
                 await supabase
@@ -379,6 +500,20 @@ export default function MockExam({ isRestDay }: { isRestDay: boolean }) {
             loadedElapsed = bestState.elapsed || 0;
             loadedCurrent = bestState.current || 0;
             loadedStartedAt = bestState.started_at;
+            // A session or result initialized under an older manifest must
+            // retain that exact TOS reference even after the active manifest changes.
+            if (
+              typeof bestState.tos_version === "string" &&
+              bestState.tos_version.length > 0
+            ) {
+              tosVersionRef.current = bestState.tos_version;
+            }
+            if (
+              bestState.tos_snapshot &&
+              typeof bestState.tos_snapshot === "object"
+            ) {
+              tosSnapshotRef.current = bestState.tos_snapshot;
+            }
           }
         }
 
@@ -532,6 +667,8 @@ export default function MockExam({ isRestDay }: { isRestDay: boolean }) {
         current,
         elapsed: latestElapsedRef.current,
         started_at: startedAtRef.current,
+        tos_version: tosVersionRef.current,
+        tos_snapshot: tosSnapshotRef.current,
         updated_at: new Date().toISOString(),
       };
 
@@ -631,30 +768,49 @@ export default function MockExam({ isRestDay }: { isRestDay: boolean }) {
       if (existingResult) {
         // Optionally update it if we want to allow overwriting with auto-submit, but standard procedure is once submitted, it's done.
         // In this context, if it already exists, we should just update it to ensure latest answers are captured.
-        const { error: updateError } = await supabase
+        const updatePayload = {
+          score,
+          correct_count: correctCount,
+          answers: originalIndexedAnswers,
+          time_taken: timeTaken,
+          tos_version: tosVersionRef.current,
+          tos_snapshot: tosSnapshotRef.current,
+        };
+        let { error: updateError } = await supabase
           .from("exam_results")
-          .update({
-            score,
-            correct_count: correctCount,
-            answers: originalIndexedAnswers,
-            time_taken: timeTaken,
-          })
+          .update(updatePayload)
           .eq("id", existingResult.id);
+        if (isMissingTosColumnError(updateError)) {
+          const fallback = await supabase
+            .from("exam_results")
+            .update(omitTosColumns(updatePayload))
+            .eq("id", existingResult.id);
+          updateError = fallback.error;
+        }
 
         if (updateError) throw updateError;
       } else {
-        const { error: insertError } = await supabase
+        const insertPayload = {
+          user_id: user?.id,
+          user_name: userName,
+          exam_id: examId,
+          score,
+          correct_count: correctCount,
+          total_count: questions.length,
+          answers: originalIndexedAnswers,
+          time_taken: timeTaken,
+          tos_version: tosVersionRef.current,
+          tos_snapshot: tosSnapshotRef.current,
+        };
+        let { error: insertError } = await supabase
           .from("exam_results")
-          .insert({
-            user_id: user?.id,
-            user_name: userName,
-            exam_id: examId,
-            score,
-            correct_count: correctCount,
-            total_count: questions.length,
-            answers: originalIndexedAnswers,
-            time_taken: timeTaken,
-          });
+          .insert(insertPayload);
+        if (isMissingTosColumnError(insertError)) {
+          const fallback = await supabase
+            .from("exam_results")
+            .insert(omitTosColumns(insertPayload));
+          insertError = fallback.error;
+        }
 
         if (insertError) throw insertError;
       }

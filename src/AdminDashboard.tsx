@@ -8,9 +8,10 @@ import { useNavigate } from "react-router-dom";
 import icon from "../icon.png";
 import LiveFeedback from "./LiveFeedback";
 import { withViewTransition } from "./utils/viewTransition";
+import TosManagement from "./components/TosManagement";
 
 type Step = "SELECT_OR_CREATE_SET" | "MANAGE_SET";
-type AdminTab = "MANAGE" | "ANALYTICS" | "LIVE_FEEDBACK";
+type AdminTab = "MANAGE" | "ANALYTICS" | "LIVE_FEEDBACK" | "TOS";
 
 // Modal component for deletion confirmations
 const ConfirmModal = ({
@@ -761,7 +762,15 @@ export default function AdminDashboard() {
         >
           Live Feedback
         </button>
+        <button
+          className={`admin-tab${activeTab === "TOS" ? " active" : ""}`}
+          onClick={() => setActiveTab("TOS")}
+        >
+          TOS Management
+        </button>
       </div>
+
+      {activeTab === "TOS" && <TosManagement />}
 
       {activeTab === "MANAGE" && (
         <div key="manage-tab" className="fade-in" style={{ marginTop: "24px" }}>
