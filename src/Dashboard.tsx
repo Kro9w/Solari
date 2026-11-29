@@ -1,4 +1,10 @@
-import { useState, useEffect } from "react";
+import React, {
+  useState,
+  useEffect,
+  useMemo,
+  useRef,
+  useLayoutEffect,
+} from "react";
 import {
   buildChecklist,
   isRestDay,
@@ -7,6 +13,14 @@ import {
   DEFAULT_SUBJECTS,
 } from "./App";
 import type { MilestoneData } from "./App";
+import { isSkipped, setSkipped } from "./utils/skipDays";
+import { openTasks, missedStudyDays } from "./utils/catchUp";
+import { deckStats } from "./utils/reviewDeck";
+import {
+  milestoneStatus,
+  formatMilestoneDate,
+  parseDateStr,
+} from "./utils/milestones";
 
 // ── quotes compiled by me hehe
 const QUOTES = [
@@ -173,7 +187,7 @@ function isDayCompleted(
   cycleLength: number,
   studyDays: number[],
 ): boolean {
-  if (isRestDay(d, studyDays)) return true;
+  if (isRestDay(d, studyDays) || isSkipped(d)) return true;
   // A day is considered complete if there is an exam score or quiz logged for it
   const score = loadJSON<number | null>(scoreKey(d), null);
   const quiz = loadJSON<boolean | null>(quizCompletedKey(d), null);
@@ -194,7 +208,7 @@ function computeStreak(
   startDate.setHours(0, 0, 0, 0);
 
   while (d >= startDate) {
-    if (isRestDay(d, studyDays)) {
+    if (isRestDay(d, studyDays) || isSkipped(d)) {
       d.setDate(d.getDate() - 1);
       continue;
     }
@@ -221,7 +235,7 @@ function computeStudyStats(
     completed = 0,
     actualCompleted = 0;
   while (d <= today) {
-    if (!isRestDay(d, studyDays)) {
+    if (!isRestDay(d, studyDays) && !isSkipped(d)) {
       total++;
       // Using exam completion for both now
       if (isDayCompleted(d, startDateStr, subjects, cycleLength, studyDays)) {
@@ -232,27 +246,6 @@ function computeStudyStats(
     d.setDate(d.getDate() + 1);
   }
   return { completed, total, actualCompleted };
-}
-
-function getLast30Scores(
-  studyDays: number[],
-): { date: string; score: number }[] {
-  const results: { date: string; score: number }[] = [];
-  const d = new Date();
-  d.setHours(0, 0, 0, 0);
-  for (let i = 29; i >= 0; i--) {
-    const dd = new Date(d);
-    dd.setDate(d.getDate() - i);
-    if (!isRestDay(dd, studyDays)) {
-      const s = loadJSON<number | null>(scoreKey(dd), null);
-      if (s !== null)
-        results.push({
-          date: `${MONTH_SHORT[dd.getMonth()]} ${dd.getDate()}`,
-          score: s,
-        });
-    }
-  }
-  return results;
 }
 
 function getWeekDates(offset: number): Date[] {
@@ -270,220 +263,376 @@ function getWeekDates(offset: number): Date[] {
   });
 }
 
-// ── sub-components
-function StatCard({
-  label,
-  value,
-  sub,
-  color,
-  onClick,
+// ── helpers for the redesigned dashboard ───────────────────────
+
+function getRecentScores(
+  studyDays: number[],
+  days: number,
+): { date: string; score: number }[] {
+  const results: { date: string; score: number }[] = [];
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  for (let i = days - 1; i >= 0; i--) {
+    const dd = new Date(d);
+    dd.setDate(d.getDate() - i);
+    if (!isRestDay(dd, studyDays)) {
+      const s = loadJSON<number | null>(scoreKey(dd), null);
+      if (s !== null)
+        results.push({
+          date: `${MONTH_SHORT[dd.getMonth()]} ${dd.getDate()}`,
+          score: s,
+        });
+    }
+  }
+  return results;
+}
+
+function bandColor(score: number): string {
+  if (score >= 90) return "var(--green)";
+  if (score >= 75) return "var(--blue)";
+  if (score >= 50) return "var(--accent)";
+  return "var(--red)";
+}
+function bandBg(score: number): string {
+  if (score >= 90) return "var(--green-bg)";
+  if (score >= 75) return "var(--blue-bg)";
+  if (score >= 50) return "var(--accent-bg)";
+  return "var(--red-bg)";
+}
+function subjectFill(score: number): string {
+  if (score >= 75) return "var(--green)";
+  if (score >= 50) return "var(--accent)";
+  return "var(--red)";
+}
+
+function dayProgress(
+  d: Date,
+  startDateStr: string,
+  subjects: typeof DEFAULT_SUBJECTS,
+  cycleLength: number,
+  studyDays: number[],
+): number {
+  const deletedTasks: string[] = loadJSON(deletedKey(d), []);
+  const builtIds = buildChecklist(
+    d,
+    startDateStr,
+    subjects,
+    cycleLength,
+    studyDays,
+  )
+    .map((i) => i.id)
+    .filter((id) => !deletedTasks.includes(id));
+  const custom: { id: string }[] = loadJSON(customKey(d), []);
+  const allIds = [...builtIds, ...custom.map((t) => t.id)];
+  const checks = loadJSON<Record<string, boolean>>(checksKey(d), {});
+  const done = allIds.filter((id) => checks[id]).length;
+  return allIds.length > 0 ? done / allIds.length : 0;
+}
+
+function useWidth(active: boolean): [React.RefObject<HTMLDivElement>, number] {
+  const ref = useRef<HTMLDivElement>(null);
+  const [w, setW] = useState(0);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    setW(el.clientWidth);
+    const ro = new ResizeObserver((entries) =>
+      setW(Math.floor(entries[0].contentRect.width)),
+    );
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [active]);
+  return [ref, w];
+}
+
+// ── tick ring: a countdown where the full circle = 366 days ─────
+// 122 ticks × 3 days = 366 days. Lit ticks are the days still to go,
+// so the arc shrinks toward 12 o'clock as the exam approaches. A major
+// tick every 10 ticks marks 30 days. Beyond 366 days the ring stays full.
+const RING_DAYS = 366;
+const RING_TICKS = 122;
+const DAYS_PER_TICK = RING_DAYS / RING_TICKS; // 3
+
+function TickRing({
+  daysLeft,
+  children,
 }: {
-  label: string;
-  value: React.ReactNode;
-  sub?: string;
-  color?: string;
-  onClick?: () => void;
+  daysLeft: number;
+  children: React.ReactNode;
 }) {
+  const clamped = Math.max(0, Math.min(RING_DAYS, daysLeft));
+  const lit = Math.ceil(clamped / DAYS_PER_TICK);
+  // the tick at the leading edge of the remaining arc (only while counting down)
+  const edge = daysLeft > 0 && daysLeft < RING_DAYS ? lit - 1 : -1;
   return (
     <div
-      onClick={onClick}
-      style={{
-        background: "var(--cream)",
-        border: "1px solid var(--cream-border)",
-        borderRadius: "var(--radius)",
-        padding: "14px 16px",
-        display: "flex",
-        flexDirection: "column",
-        gap: 4,
-        cursor: onClick ? "pointer" : "default",
-      }}
+      className="dx-ring"
+      role="img"
+      aria-label={`${Math.max(0, daysLeft)} days to go`}
+      title="Full circle = 366 days · each tick = 3 days"
     >
-      <div
-        style={{
-          fontSize: "calc(11px * var(--scale, 1))",
-          color: "var(--ink-faint)",
-          fontWeight: 500,
-          textTransform: "uppercase",
-          letterSpacing: "0.04em",
-        }}
-      >
-        {label}
-      </div>
-      <div
-        style={{
-          fontFamily: "var(--font-display)",
-          fontSize: "calc(28px * var(--scale, 1))",
-          color: color || "var(--ink)",
-          lineHeight: 1.1,
-        }}
-      >
-        {value}
-      </div>
-      {sub && (
-        <div
-          style={{
-            fontSize: "calc(11px * var(--scale, 1))",
-            color: "var(--ink-muted)",
-          }}
-        >
-          {sub}
-        </div>
-      )}
+      <svg viewBox="0 0 240 240" aria-hidden="true">
+        {Array.from({ length: RING_TICKS }).map((_, i) => {
+          const a = (i / RING_TICKS) * Math.PI * 2 - Math.PI / 2;
+          const major = i % 10 === 0;
+          const isEdge = i === edge;
+          const r1 = major ? 100 : 104;
+          const r2 = isEdge ? 120 : 114;
+          return (
+            <line
+              key={i}
+              className="dx-tick"
+              style={{ animationDelay: `${Math.min(i, 60) * 8}ms` }}
+              x1={120 + Math.cos(a) * r1}
+              y1={120 + Math.sin(a) * r1}
+              x2={120 + Math.cos(a) * r2}
+              y2={120 + Math.sin(a) * r2}
+              stroke={
+                isEdge
+                  ? "var(--sienna)"
+                  : i < lit
+                    ? "var(--accent)"
+                    : "var(--cream-border)"
+              }
+              strokeWidth={major || isEdge ? 2 : 1}
+              strokeLinecap="round"
+            />
+          );
+        })}
+      </svg>
+      <div className="dx-ring-center">{children}</div>
     </div>
   );
 }
 
-function MiniLineChart({
+// ── score trend (responsive, interactive) ─────────────────────
+function TrendChart({
   scores,
+  onEmptyAction,
 }: {
   scores: { date: string; score: number }[];
+  onEmptyAction: () => void;
 }) {
-  if (scores.length === 0)
+  const n = scores.length;
+  const [wrapRef, w] = useWidth(n > 0);
+  const [active, setActive] = useState<number | null>(null);
+
+  if (n === 0)
     return (
-      <div
-        style={{
-          height: 90,
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-        }}
-      >
-        <span
-          style={{
-            fontSize: "calc(12px * var(--scale, 1))",
-            color: "var(--ink-faint)",
-            fontStyle: "italic",
-          }}
-        >
-          Complete a mock exam to see scores here
-        </span>
+      <div className="dx-empty">
+        <div className="dx-empty-title">No scores yet</div>
+        <p>Finish a mock exam and your trend will appear here.</p>
+        <button className="dash-btn-ghost" onClick={onEmptyAction}>
+          Go to practice
+        </button>
       </div>
     );
-  const W = 500,
-    H = 90,
-    PAD = { top: 10, right: 12, bottom: 20, left: 28 };
-  const innerW = W - PAD.left - PAD.right,
-    innerH = H - PAD.top - PAD.bottom;
-  const min = Math.max(0, Math.min(...scores.map((s) => s.score)) - 10);
-  const max = Math.min(100, Math.max(...scores.map((s) => s.score)) + 5);
-  const range = max - min || 1;
-  const pts = scores.map((s, i) => ({
-    x: PAD.left + (i / Math.max(scores.length - 1, 1)) * innerW,
-    y: PAD.top + (1 - (s.score - min) / range) * innerH,
-    ...s,
-  }));
-  const pathD = pts
-    .map((p, i) => `${i === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+
+  const H = w > 0 && w < 480 ? 190 : 230;
+  const PAD = { top: 14, right: 40, bottom: 28, left: 28 };
+  const innerW = Math.max(10, w - PAD.left - PAD.right);
+  const innerH = H - PAD.top - PAD.bottom;
+  const minScore = Math.min(...scores.map((s) => s.score));
+  const lo = Math.max(0, Math.min(70, Math.floor((minScore - 5) / 10) * 10));
+  const yOf = (v: number) => PAD.top + (1 - (v - lo) / (100 - lo)) * innerH;
+  const xOf = (i: number) =>
+    n === 1 ? PAD.left + innerW / 2 : PAD.left + (i / (n - 1)) * innerW;
+  const pts = scores.map((s, i) => ({ ...s, x: xOf(i), y: yOf(s.score) }));
+  const line = pts
+    .map((p, i) => `${i ? "L" : "M"}${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
     .join(" ");
-  const areaD =
-    pts.length > 1
-      ? `${pathD} L ${pts[pts.length - 1].x.toFixed(1)} ${(PAD.top + innerH).toFixed(1)} L ${pts[0].x.toFixed(1)} ${(PAD.top + innerH).toFixed(1)} Z`
+  const area =
+    n > 1
+      ? `${line} L${pts[n - 1].x.toFixed(1)} ${PAD.top + innerH} L${pts[0].x.toFixed(1)} ${PAD.top + innerH} Z`
       : "";
-  const gridLines = [0, 25, 50, 75, 90, 100]
-    .map((v) => ({ v, y: PAD.top + (1 - (v - min) / range) * innerH }))
-    .filter((g) => g.y >= PAD.top && g.y <= PAD.top + innerH);
-  const last = pts[pts.length - 1];
-  const avg = Math.round(
-    scores.reduce((a, s) => a + s.score, 0) / scores.length,
-  );
+  const grid = [0, 25, 50, 75, 100].filter((v) => v >= lo);
+
+  const idx = active ?? n - 1;
+  const cur = scores[idx];
+  const prev = idx > 0 ? scores[idx - 1] : null;
+  const delta = prev ? cur.score - prev.score : null;
+
+  const pick = (clientX: number, el: SVGSVGElement) => {
+    const rect = el.getBoundingClientRect();
+    const x = clientX - rect.left - PAD.left;
+    const i = n === 1 ? 0 : Math.round((x / innerW) * (n - 1));
+    setActive(Math.max(0, Math.min(n - 1, i)));
+  };
+
   return (
     <div>
-      <svg
-        viewBox={`0 0 ${W} ${H}`}
-        style={{ width: "100%", height: "auto", overflow: "visible" }}
-      >
-        <defs>
-          <linearGradient id="ag" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.15" />
-            <stop offset="100%" stopColor="var(--accent)" stopOpacity="0" />
-          </linearGradient>
-        </defs>
-        {gridLines.map((g) => (
-          <g key={g.v}>
-            <line
-              x1={PAD.left}
-              y1={g.y}
-              x2={PAD.left + innerW}
-              y2={g.y}
-              stroke="var(--cream-border)"
-              strokeWidth="0.5"
-              strokeDasharray="3,3"
-            />
-            <text
-              x={PAD.left - 4}
-              y={g.y + 3.5}
-              textAnchor="end"
-              fontSize="8"
-              fill="var(--ink-faint)"
-            >
-              {g.v}
-            </text>
-          </g>
-        ))}
-        {areaD && <path d={areaD} fill="url(#ag)" />}
-        {pts.length > 1 && (
-          <path
-            d={pathD}
-            fill="none"
-            stroke="var(--accent)"
-            strokeWidth="1.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        )}
-        {pts.map((p, i) => (
-          <circle key={i} cx={p.x} cy={p.y} r="2.5" fill="var(--accent)" />
-        ))}
-        {last && (
-          <text
-            x={last.x}
-            y={last.y - 6}
-            textAnchor="middle"
-            fontSize="9"
-            fontWeight="500"
-            fill="var(--accent)"
+      <div className="dx-readout" aria-live="polite">
+        <div>
+          <div className="dx-readout-date">
+            {cur.date}
+            {active === null && " · latest"}
+          </div>
+          <div
+            className="dx-readout-value"
+            style={{ color: bandColor(cur.score) }}
           >
-            {last.score}
-          </text>
+            {cur.score}
+            <span>/100</span>
+          </div>
+        </div>
+        {delta !== null && (
+          <div
+            className="dash-badge"
+            style={{
+              background: delta >= 0 ? "var(--green-bg)" : "var(--red-bg)",
+              color: delta >= 0 ? "var(--green)" : "var(--red)",
+            }}
+          >
+            {delta >= 0 ? "+" : "−"}
+            {Math.abs(delta)} vs previous
+          </div>
         )}
-        {scores.length > 1 && (
-          <>
+      </div>
+
+      <div ref={wrapRef} style={{ width: "100%" }}>
+        {w > 0 && (
+          <svg
+            width={w}
+            height={H}
+            tabIndex={0}
+            role="img"
+            aria-label={`Score trend, ${n} exams. Use left and right arrow keys to inspect.`}
+            style={{ display: "block", touchAction: "pan-y", outline: "none" }}
+            onPointerMove={(e) => pick(e.clientX, e.currentTarget)}
+            onPointerDown={(e) => pick(e.clientX, e.currentTarget)}
+            onPointerLeave={(e) => e.pointerType === "mouse" && setActive(null)}
+            onBlur={() => setActive(null)}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowLeft") {
+                e.preventDefault();
+                setActive(Math.max(0, idx - 1));
+              } else if (e.key === "ArrowRight") {
+                e.preventDefault();
+                setActive(Math.min(n - 1, idx + 1));
+              }
+            }}
+          >
+            <defs>
+              <linearGradient id="dxArea" x1="0" y1="0" x2="0" y2="1">
+                <stop
+                  offset="0%"
+                  stopColor="var(--accent)"
+                  stopOpacity="0.14"
+                />
+                <stop offset="100%" stopColor="var(--accent)" stopOpacity="0" />
+              </linearGradient>
+            </defs>
+
+            {grid.map((v) => {
+              const pass = v === 75;
+              const danger = v === 50;
+              return (
+                <g key={v}>
+                  <line
+                    x1={PAD.left}
+                    x2={PAD.left + innerW}
+                    y1={yOf(v)}
+                    y2={yOf(v)}
+                    stroke={
+                      pass
+                        ? "var(--green)"
+                        : danger
+                          ? "var(--red)"
+                          : "var(--cream-border)"
+                    }
+                    strokeWidth={pass || danger ? 1 : 0.75}
+                    strokeDasharray={pass || danger ? "4 4" : undefined}
+                    opacity={pass || danger ? 0.55 : 1}
+                  />
+                  <text
+                    x={PAD.left - 6}
+                    y={yOf(v) + 3}
+                    textAnchor="end"
+                    fontSize="9"
+                    fill="var(--ink-faint)"
+                  >
+                    {v}
+                  </text>
+                  {(pass || danger) && (
+                    <text
+                      x={PAD.left + innerW + 6}
+                      y={yOf(v) + 3}
+                      fontSize="9"
+                      letterSpacing="0.05em"
+                      fill={pass ? "var(--green)" : "var(--red)"}
+                    >
+                      {pass ? "PASS" : "RISK"}
+                    </text>
+                  )}
+                </g>
+              );
+            })}
+
+            {area && <path d={area} fill="url(#dxArea)" />}
+            {n > 1 && (
+              <path
+                d={line}
+                fill="none"
+                stroke="var(--accent)"
+                strokeWidth="1.75"
+                strokeLinejoin="round"
+                strokeLinecap="round"
+              />
+            )}
+
+            {/* active guide */}
+            <line
+              x1={pts[idx].x}
+              x2={pts[idx].x}
+              y1={PAD.top}
+              y2={PAD.top + innerH}
+              stroke="var(--ink-faint)"
+              strokeWidth="1"
+              strokeDasharray="2 3"
+              opacity={active === null ? 0 : 0.7}
+            />
+
+            {pts.map((p, i) => (
+              <circle
+                key={i}
+                cx={p.x}
+                cy={p.y}
+                r={i === idx ? 5 : n > 40 ? 2 : 3}
+                fill={i === idx ? bandColor(p.score) : "var(--cream)"}
+                stroke={bandColor(p.score)}
+                strokeWidth="1.5"
+              />
+            ))}
+
             <text
               x={pts[0].x}
-              y={PAD.top + innerH + 14}
-              textAnchor="middle"
-              fontSize="8"
+              y={H - 8}
+              textAnchor={n === 1 ? "middle" : "start"}
+              fontSize="9"
               fill="var(--ink-faint)"
             >
-              {scores[0].date}
+              {pts[0].date}
             </text>
-            <text
-              x={last.x}
-              y={PAD.top + innerH + 14}
-              textAnchor="middle"
-              fontSize="8"
-              fill="var(--ink-faint)"
-            >
-              {scores[scores.length - 1].date}
-            </text>
-          </>
+            {n > 1 && (
+              <text
+                x={pts[n - 1].x}
+                y={H - 8}
+                textAnchor="end"
+                fontSize="9"
+                fill="var(--ink-faint)"
+              >
+                {pts[n - 1].date}
+              </text>
+            )}
+          </svg>
         )}
-      </svg>
-      <div
-        style={{
-          fontSize: "calc(11px * var(--scale, 1))",
-          color: "var(--ink-faint)",
-          marginTop: 4,
-          textAlign: "right",
-        }}
-      >
-        {scores.length} exam{scores.length !== 1 ? "s" : ""} · avg {avg}/100
       </div>
     </div>
   );
 }
 
-function WeeklyOverview({
+// ── week list ──────────────────────────────────────────────────
+function WeekList({
   weekOffset,
   startDateStr,
   subjects,
@@ -498,19 +647,14 @@ function WeeklyOverview({
 }) {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
-  const weekDates = getWeekDates(weekOffset);
+  const days = getWeekDates(weekOffset);
   return (
-    <div
-      style={{
-        display: "grid",
-        gridTemplateColumns: "repeat(7, minmax(0, 1fr))",
-        gap: 6,
-      }}
-    >
-      {weekDates.map((d) => {
+    <div>
+      {days.map((d) => {
         const isToday = d.toDateString() === today.toDateString();
-        const past = d < today;
-        const rest = isRestDay(d, studyDays);
+        const weekdayRest = isRestDay(d, studyDays);
+        const skipped = !weekdayRest && isSkipped(d);
+        const rest = weekdayRest || skipped;
         const { short } = getSubjectForDate(
           d,
           startDateStr,
@@ -519,130 +663,61 @@ function WeeklyOverview({
           studyDays,
         );
         const score = loadJSON<number | null>(scoreKey(d), null);
-        let completion = 0;
-        if (!rest) {
-          const deletedTasks: string[] = loadJSON(deletedKey(d), []);
-          const builtIds = buildChecklist(
-            d,
-            startDateStr,
-            subjects,
-            cycleLength,
-            studyDays,
-          )
-            .map((i) => i.id)
-            .filter((id) => !deletedTasks.includes(id));
-          const custom: { id: string }[] = loadJSON(customKey(d), []);
-          const allIds = [...builtIds, ...custom.map((t) => t.id)];
-          const checks = loadJSON<Record<string, boolean>>(checksKey(d), {});
-          const done = allIds.filter((id) => checks[id]).length;
-          completion = allIds.length > 0 ? done / allIds.length : 0;
-        }
+        const prog = rest
+          ? 0
+          : dayProgress(d, startDateStr, subjects, cycleLength, studyDays);
         return (
           <div
             key={d.toISOString()}
-            style={{
-              background: isToday ? "var(--accent-bg)" : "var(--cream)",
-              border: `1px solid ${isToday ? "var(--accent-light)" : "var(--cream-border)"}`,
-              borderRadius: "var(--radius-sm)",
-              padding: "8px 6px",
-              opacity: past && !isToday ? 0.75 : 1,
-            }}
+            className={`dx-day${isToday ? " today" : ""}${d < today && !isToday ? " past" : ""}`}
           >
-            <div
-              style={{
-                fontSize: "calc(10px * var(--scale, 1))",
-                fontWeight: 500,
-                color: isToday ? "var(--accent)" : "var(--ink-faint)",
-                marginBottom: 2,
-              }}
-            >
-              {DAY_SHORT[d.getDay()]}
+            <div className="dx-day-date">
+              <span>{DAY_SHORT[d.getDay()]}</span>
+              <strong>{d.getDate()}</strong>
             </div>
-            <div
-              style={{
-                fontSize: "calc(12px * var(--scale, 1))",
-                fontWeight: 500,
-                color: "var(--ink)",
-                marginBottom: 6,
-              }}
-            >
-              {d.getDate()}
-            </div>
-            {rest ? (
-              <div
-                style={{
-                  fontSize: "calc(9px * var(--scale, 1))",
-                  color: "var(--ink-faint)",
-                  fontStyle: "italic",
-                }}
-              >
-                rest
-              </div>
-            ) : (
-              <>
-                <div
-                  style={{
-                    fontSize: "calc(9px * var(--scale, 1))",
-                    padding: "1px 4px",
-                    borderRadius: 3,
-                    marginBottom: 3,
-                    background: "var(--blue-bg)",
-                    color: "var(--blue)",
-                  }}
-                >
-                  {short}
-                </div>
-                {score !== null && (
-                  <div
+            <div className="dx-day-main">
+              {rest ? (
+                <span className="dx-day-rest">
+                  {skipped ? "Skipped" : "Rest day"}
+                </span>
+              ) : (
+                <>
+                  <span
+                    className="dash-badge"
                     style={{
-                      fontSize: "calc(9px * var(--scale, 1))",
-                      padding: "1px 4px",
-                      borderRadius: 3,
-                      marginBottom: 3,
-                      background:
-                        score >= 90
-                          ? "var(--green-bg)"
-                          : score >= 75
-                            ? "var(--blue-bg)"
-                            : score >= 50
-                              ? "var(--accent-bg)"
-                              : "var(--red-bg)",
-                      color:
-                        score >= 90
-                          ? "var(--green)"
-                          : score >= 75
-                            ? "var(--blue)"
-                            : score >= 50
-                              ? "var(--accent)"
-                              : "var(--red)",
+                      background: "var(--blue-bg)",
+                      color: "var(--blue)",
                     }}
                   >
-                    {score}/100
-                  </div>
-                )}
-                {completion > 0 && (
+                    {short}
+                  </span>
                   <div
-                    style={{
-                      height: 3,
-                      background: "var(--cream-border)",
-                      borderRadius: 2,
-                      marginTop: 4,
-                      overflow: "hidden",
-                    }}
+                    className="dx-day-track"
+                    aria-label={`${Math.round(prog * 100)}% of tasks done`}
                   >
                     <div
                       style={{
-                        height: "100%",
-                        width: `${completion * 100}%`,
+                        width: `${prog * 100}%`,
                         background:
-                          completion >= 1 ? "var(--green)" : "var(--accent)",
-                        borderRadius: 2,
+                          prog === 1 ? "var(--green)" : "var(--accent)",
                       }}
                     />
                   </div>
-                )}
-              </>
-            )}
+                </>
+              )}
+            </div>
+            <div className="dx-day-score">
+              {score !== null ? (
+                <span
+                  className="dash-badge"
+                  style={{ background: bandBg(score), color: bandColor(score) }}
+                >
+                  {score}
+                </span>
+              ) : (
+                <span style={{ color: "var(--ink-faint)" }}>—</span>
+              )}
+            </div>
           </div>
         );
       })}
@@ -650,7 +725,7 @@ function WeeklyOverview({
   );
 }
 
-// ── main dashboard proper
+// ── main component ─────────────────────────────────────────────
 export default function Dashboard({
   userName,
   startDateStr,
@@ -659,6 +734,7 @@ export default function Dashboard({
   cycleLength,
   studyDays,
   onNavigateToPractice,
+  onNavigateToChecklist,
 }: {
   userName: string;
   startDateStr: string;
@@ -667,110 +743,20 @@ export default function Dashboard({
   cycleLength: number;
   studyDays: number[];
   onNavigateToPractice: () => void;
+  onNavigateToChecklist?: () => void;
 }) {
   const [weekOffset, setWeekOffset] = useState(0);
-
-  const [weaknesses, setWeaknesses] = useState<
-    { short: string; name: string; score: number }[]
-  >([]);
-  const [p2pWeaknesses, setP2pWeaknesses] = useState<
+  const [skipTick, setSkipTick] = useState(0);
+  const [range, setRange] = useState<30 | 90>(30);
+  const [subjectStats, setSubjectStats] = useState<
     {
       short: string;
       name: string;
-      score: number;
-      preScore: number | null;
-      postScore: number | null;
+      weight: number;
+      score: number | null;
+      count: number;
     }[]
   >([]);
-  const [showP2p, setShowP2p] = useState(false);
-
-  useEffect(() => {
-    const exams = loadSavedExams();
-    const subjectStats: Record<
-      string,
-      { totalScore: number; count: number; name: string }
-    > = {};
-
-    subjects.forEach((s) => {
-      subjectStats[s.short] = { totalScore: 0, count: 0, name: s.name };
-    });
-
-    const p2pStats: Record<
-      string,
-      { preScore: number | null; postScore: number | null }
-    > = {};
-    subjects.forEach((s) => {
-      p2pStats[s.short] = { preScore: null, postScore: null };
-    });
-
-    exams.forEach((e: any) => {
-      // e.examCode is something like "LOM_1" or "LOM"
-      const shortCode = e.examCode?.split("_")[0];
-
-      if (e.sessionType === "p2p" && e.examCode) {
-        const type = e.examCode.split("_")[1]; // PRE or POST
-        if (shortCode && p2pStats[shortCode]) {
-          if (type === "PRE") p2pStats[shortCode].preScore = e.score;
-          if (type === "POST") p2pStats[shortCode].postScore = e.score;
-        }
-      } else {
-        if (shortCode && subjectStats[shortCode] && e.sessionType !== "p2p") {
-          subjectStats[shortCode].totalScore += e.score;
-          subjectStats[shortCode].count += 1;
-        }
-      }
-    });
-
-    const calculated = subjects.map((s) => {
-      const stat = subjectStats[s.short];
-      const avgScore =
-        stat.count > 0 ? Math.round(stat.totalScore / stat.count) : null;
-      return {
-        short: s.short,
-        name: s.name,
-        score: avgScore,
-      };
-    });
-
-    // Make sure we have 6 subjects
-    setWeaknesses(
-      calculated as { short: string; name: string; score: number }[],
-    );
-
-    const calculatedP2p = subjects.map((s) => {
-      const stats = p2pStats[s.short];
-      // Display the post score if it exists, otherwise pre score.
-      // If neither, then null.
-      const scoreToUse =
-        stats.postScore !== null ? stats.postScore : stats.preScore;
-      return {
-        short: s.short,
-        name: s.name,
-        score: scoreToUse,
-        preScore: stats.preScore,
-        postScore: stats.postScore,
-      };
-    });
-    setP2pWeaknesses(calculatedP2p as any);
-  }, [subjects]);
-
-  const activeWeaknesses = showP2p ? p2pWeaknesses : weaknesses;
-
-  const validWeaknesses = activeWeaknesses.filter((w) => w.score !== null);
-  const totalGWA =
-    validWeaknesses.length > 0
-      ? Math.round(
-          validWeaknesses.reduce((a, b) => a + b.score, 0) /
-            validWeaknesses.length,
-        )
-      : null;
-
-  // Find the subject with the lowest score for the report
-  const sortedWeaknesses = [...validWeaknesses].sort(
-    (a, b) => a.score - b.score,
-  );
-  const lowestSubject =
-    sortedWeaknesses.length > 0 ? sortedWeaknesses[0] : null;
   const [scores, setScores] = useState<{ date: string; score: number }[]>([]);
   const [streak, setStreak] = useState(0);
   const [studyStats, setStudyStats] = useState({
@@ -780,35 +766,53 @@ export default function Dashboard({
   });
 
   useEffect(() => {
-    setScores(getLast30Scores(studyDays));
+    const exams = loadSavedExams();
+    const agg: Record<string, { total: number; count: number }> = {};
+    subjects.forEach((s) => (agg[s.short] = { total: 0, count: 0 }));
+    exams.forEach((e: any) => {
+      const code = e.examCode?.split("_")[0];
+      if (code && agg[code]) {
+        agg[code].total += e.score;
+        agg[code].count += 1;
+      }
+    });
+    setSubjectStats(
+      subjects.map((s) => ({
+        short: s.short,
+        name: s.name,
+        weight: (s as any).weight || 0,
+        score:
+          agg[s.short].count > 0
+            ? Math.round(agg[s.short].total / agg[s.short].count)
+            : null,
+        count: agg[s.short].count,
+      })),
+    );
+  }, [subjects]);
+
+  useEffect(() => {
+    setScores(getRecentScores(studyDays, range));
+  }, [studyDays, range]);
+
+  useEffect(() => {
     setStreak(computeStreak(startDateStr, subjects, cycleLength, studyDays));
     setStudyStats(
       computeStudyStats(startDateStr, subjects, cycleLength, studyDays),
     );
-  }, [startDateStr, subjects, cycleLength, studyDays]);
+  }, [startDateStr, subjects, cycleLength, studyDays, skipTick]);
 
   const today = new Date();
+  today.setHours(0, 0, 0, 0);
   const startDate = new Date(startDateStr);
   startDate.setHours(0, 0, 0, 0);
-  const examMs = milestones.find((m) => m.id === "exam")!;
-  const examDate = new Date(examMs.dateStr);
-  const daysToBoard = getDaysUntil(examDate);
-  const totalStudyDays = Math.floor(
-    (examDate.getTime() - startDate.getTime()) / 86400000,
-  );
-  const studyDaysElapsed = Math.floor(
-    (today.getTime() - startDate.getTime()) / 86400000,
-  );
-  const studyProgress =
-    totalStudyDays > 0
-      ? Math.min(1, Math.max(0, studyDaysElapsed / totalStudyDays))
-      : 0;
-  // completion rate uses actual 100% completions
+  const examMs = milestones.find((m) => m.id === "exam");
+  const examDate = parseDateStr(examMs?.dateStr);
+  const daysToBoard = examDate ? getDaysUntil(examDate) : null;
+
   const completionRate =
     studyStats.total > 0
       ? Math.round((studyStats.actualCompleted / studyStats.total) * 100)
       : 0;
-
   const latestScore =
     scores.length > 0 ? scores[scores.length - 1].score : null;
   const avgScore =
@@ -818,6 +822,46 @@ export default function Dashboard({
   const bestScore =
     scores.length > 0 ? Math.max(...scores.map((s) => s.score)) : null;
 
+  const covered = subjectStats.filter((s) => s.score !== null);
+  const weightSum = covered.reduce((a, s) => a + s.weight, 0);
+  const weightedAvg =
+    covered.length === 0
+      ? null
+      : weightSum > 0
+        ? Math.round(
+            covered.reduce((a, s) => a + (s.score as number) * s.weight, 0) /
+              weightSum,
+          )
+        : Math.round(
+            covered.reduce((a, s) => a + (s.score as number), 0) /
+              covered.length,
+          );
+  const ranked = [...subjectStats].sort((a, b) => {
+    if (a.score === null && b.score === null) return 0;
+    if (a.score === null) return 1;
+    if (b.score === null) return -1;
+    return a.score - b.score;
+  });
+  const lowest = covered.length
+    ? [...covered].sort((a, b) => (a.score as number) - (b.score as number))[0]
+    : null;
+
+  const weekdayRest = isRestDay(today, studyDays);
+  const skippedToday = !weekdayRest && isSkipped(today);
+  const restToday = weekdayRest || skippedToday;
+  // review cards due, and what's still open from the past week
+  const deck = useMemo(() => deckStats(), []);
+  const behind = useMemo(
+    () =>
+      openTasks(today, startDate).length +
+      missedStudyDays(today, startDate, studyDays).length,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [skipTick, startDateStr, studyDays],
+  );
+  function toggleSkipToday() {
+    setSkipped(today, !skippedToday);
+    setSkipTick((t) => t + 1);
+  }
   const { subject: currentSubject } = getSubjectForDate(
     today,
     startDateStr,
@@ -825,847 +869,393 @@ export default function Dashboard({
     cycleLength,
     studyDays,
   );
-
-  const isTodayCompleted = isDayCompleted(
+  const doneToday = isDayCompleted(
     today,
     startDateStr,
     subjects,
     cycleLength,
     studyDays,
   );
-
-  const scoreColor =
-    latestScore !== null
-      ? latestScore >= 90
-        ? "var(--green)"
-        : latestScore >= 75
-          ? "var(--blue)"
-          : latestScore >= 50
-            ? "var(--accent)"
-            : "var(--red)"
-      : "var(--ink-faint)";
-
   const quote = getDailyQuote();
+  const weekLabel =
+    weekOffset === 0
+      ? "This week"
+      : weekOffset === -1
+        ? "Last week"
+        : weekOffset === 1
+          ? "Next week"
+          : `Week ${weekOffset > 0 ? "+" : ""}${weekOffset}`;
+  const fmt = (d: Date, withYear = false) =>
+    d.toLocaleDateString("en-PH", {
+      month: "short",
+      day: "numeric",
+      ...(withYear ? { year: "numeric" } : {}),
+    });
+  const nextMilestoneId = milestones.find((m) => {
+    const st = milestoneStatus(m);
+    return (
+      st.state === "upcoming" || st.state === "today" || st.state === "ongoing"
+    );
+  })?.id;
 
   return (
-    <div
-      style={{
-        padding: "20px 24px",
-        display: "flex",
-        flexDirection: "column",
-        gap: 20,
-      }}
-    >
-      {/* quote */}
-      <div
-        style={{
-          background: "var(--cream-dark)",
-          border: "1px solid var(--cream-border)",
-          borderLeft: "3px solid var(--accent)",
-          borderRadius: "var(--radius)",
-          padding: "16px 20px",
-        }}
-      >
-        <div
-          style={{
-            fontFamily: "var(--font-display)",
-            fontSize: "calc(15px * var(--scale, 1))",
-            color: "var(--ink)",
-            lineHeight: 1.6,
-            fontStyle: "italic",
-            marginBottom: 10,
-          }}
-        >
-          "{quote.text}"
-        </div>
-        <div
-          style={{
-            fontSize: "calc(11px * var(--scale, 1))",
-            fontWeight: 500,
-            color: "var(--accent)",
-            letterSpacing: "0.04em",
-            textTransform: "uppercase",
-          }}
-        >
-          — {quote.author}
-        </div>
-      </div>
-
-      {/* stat cards */}
-      <div
-        className="dashboard-stats-grid-4"
-        style={{ gap: 10, marginBottom: 24 }}
-      >
-        <StatCard
-          label="Days to CBLEL"
-          value={daysToBoard}
-          sub={examDate.toLocaleDateString("en-PH", {
-            month: "short",
-            day: "numeric",
-            year: "numeric",
-          })}
-          color="var(--accent)"
-        />
-        <StatCard
-          label="Study streak"
-          value={
-            <span style={{ opacity: isTodayCompleted ? 1 : 0.4 }}>
-              {isTodayCompleted ? streak : 0}d
-            </span>
-          }
-          sub={streak > 0 ? "Keep going!" : "Take an exam today"}
-          color={streak >= 5 ? "var(--green)" : "var(--ink)"}
-          onClick={!isTodayCompleted ? onNavigateToPractice : undefined}
-        />
-        <StatCard
-          label="Days completed"
-          value={`${studyStats.completed}/${studyStats.total}`}
-          sub={`${completionRate}% full completion rate`}
-        />
-        <StatCard
-          label="Latest score"
-          value={latestScore !== null ? `${latestScore}` : "—"}
-          sub={
-            avgScore !== null
-              ? `avg ${avgScore} · best ${bestScore}`
-              : "No scores yet"
-          }
-          color={scoreColor}
-        />
-      </div>
-
-      {/* journey bar */}
-      <div
-        style={{
-          background: "var(--cream)",
-          border: "1px solid var(--cream-border)",
-          borderRadius: "var(--radius)",
-          padding: "14px 16px",
-          marginBottom: 16,
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "baseline",
-            marginBottom: 8,
-          }}
-        >
-          <span
-            style={{
-              fontSize: "calc(13px * var(--scale, 1))",
-              fontWeight: 500,
-              color: "var(--ink)",
-            }}
-          >
-            {userName}'s journey to board exam
-          </span>
-          <span
-            style={{
-              fontSize: "calc(12px * var(--scale, 1))",
-              color: "var(--ink-muted)",
-            }}
-          >{`Studying: ${currentSubject}`}</span>
-        </div>
-        <div
-          style={{
-            height: 6,
-            background: "var(--cream-border)",
-            borderRadius: 3,
-            overflow: "hidden",
-          }}
-        >
-          <div
-            style={{
-              height: "100%",
-              width: `${studyProgress * 100}%`,
-              background:
-                "linear-gradient(90deg, var(--accent-light), var(--accent))",
-              borderRadius: 3,
-              transition: "width 0.5s ease",
-            }}
-          />
-        </div>
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            marginTop: 6,
-          }}
-        >
-          <span
-            style={{
-              fontSize: "calc(10px * var(--scale, 1))",
-              color: "var(--ink-faint)",
-            }}
-          >
-            {startDate.toLocaleDateString("en-PH", {
-              month: "short",
+    <div className="dx-shell">
+      {/* ── today ── */}
+      <section className="dx-hero">
+        <div className="dx-hero-text">
+          <div className="sinag-eyebrow">
+            Today ·{" "}
+            {today.toLocaleDateString("en-PH", {
+              weekday: "long",
+              month: "long",
               day: "numeric",
-              year: "numeric",
             })}
-          </span>
-          <span
-            style={{
-              fontSize: "calc(10px * var(--scale, 1))",
-              fontWeight: 500,
-              color: "var(--accent)",
-            }}
-          >
-            {Math.round(studyProgress * 100)}% through prep
-          </span>
-          <span
-            style={{
-              fontSize: "calc(10px * var(--scale, 1))",
-              color: "var(--ink-faint)",
-            }}
-          >
-            {examDate.toLocaleDateString("en-PH", {
-              month: "short",
-              day: "numeric",
-              year: "numeric",
-            })}
-          </span>
-        </div>
-      </div>
-
-      {/* mock exam chart */}
-      <div
-        style={{
-          background: "var(--cream)",
-          border: "1px solid var(--cream-border)",
-          borderRadius: "var(--radius)",
-          padding: "14px 16px",
-          marginBottom: 16,
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            marginBottom: 12,
-          }}
-        >
-          <span
-            style={{
-              fontSize: "calc(13px * var(--scale, 1))",
-              fontWeight: 500,
-              color: "var(--ink)",
-            }}
-          >
-            Mock exam scores — last 30 days
-          </span>
-          {scores.length > 0 && (
-            <div style={{ display: "flex", gap: 10 }}>
-              {[
-                { label: "Avg", value: avgScore },
-                { label: "Best", value: bestScore },
-              ].map((s) => (
-                <div key={s.label} style={{ textAlign: "right" }}>
-                  <div
-                    style={{
-                      fontSize: "calc(10px * var(--scale, 1))",
-                      color: "var(--ink-faint)",
-                    }}
-                  >
-                    {s.label}
-                  </div>
-                  <div
-                    style={{
-                      fontSize: "calc(14px * var(--scale, 1))",
-                      fontWeight: 500,
-                      color: "var(--ink)",
-                    }}
-                  >
-                    {s.value}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-        <MiniLineChart scores={scores} />
-        <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
-          {[
-            {
-              label: "90–100",
-              note: "Topnotcher",
-              bg: "var(--green-bg)",
-              color: "var(--green)",
-            },
-            {
-              label: "75–89",
-              note: "Passing",
-              bg: "var(--blue-bg)",
-              color: "var(--blue)",
-            },
-            {
-              label: "50–74",
-              note: "Keep pushing",
-              bg: "var(--accent-bg)",
-              color: "var(--accent)",
-            },
-            {
-              label: "0–49",
-              note: "Review",
-              bg: "var(--red-bg)",
-              color: "var(--red)",
-            },
-          ].map((b) => (
-            <div
-              key={b.label}
-              style={{
-                padding: "4px 8px",
-                borderRadius: 4,
-                background: b.bg,
-                flex: 1,
-              }}
-            >
-              <div
-                style={{
-                  fontSize: "calc(10px * var(--scale, 1))",
-                  fontWeight: 500,
-                  color: b.color,
-                }}
-              >
-                {b.label}
-              </div>
-              <div
-                style={{
-                  fontSize: "calc(9px * var(--scale, 1))",
-                  color: b.color,
-                  opacity: 0.8,
-                }}
-              >
-                {b.note}
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      {/* subject weaknesses */}
-      <div
-        style={{
-          background: "var(--cream)",
-          border: "1px solid var(--cream-border)",
-          borderRadius: "var(--radius)",
-          padding: "14px 16px",
-          marginBottom: 16,
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            marginBottom: 12,
-          }}
-        >
-          <div
-            style={{
-              fontSize: "calc(13px * var(--scale, 1))",
-              fontWeight: 500,
-              color: "var(--ink)",
-            }}
-          >
-            Subject weaknesses
           </div>
-          {p2pWeaknesses.some(
-            (w) => w.preScore !== null || w.postScore !== null,
-          ) && (
+          <h1 className="sinag-heading dx-hero-title">
+            {weekdayRest
+              ? "Rest day"
+              : skippedToday
+                ? "Day skipped"
+                : currentSubject}
+          </h1>
+          <p className="dx-hero-sub">
+            {weekdayRest
+              ? `Nothing scheduled, ${userName}. Recover — your streak is safe.`
+              : skippedToday
+                ? "Marked as skipped. Your streak and completion rate aren't affected."
+                : doneToday
+                  ? "Today's exam is logged. Anything more is bonus."
+                  : "No exam logged yet. One mock or quiz today keeps your streak alive."}
+          </p>
+          <div className="dx-hero-actions">
             <button
-              onClick={() => setShowP2p(!showP2p)}
-              style={{
-                fontSize: "calc(11px * var(--scale, 1))",
-                padding: "4px 8px",
-                borderRadius: "var(--radius-sm)",
-                background: showP2p ? "var(--accent)" : "var(--cream-dark)",
-                color: showP2p ? "#fff" : "var(--ink-muted)",
-                border: "1px solid var(--cream-border)",
-                cursor: "pointer",
-              }}
+              className={
+                doneToday || restToday ? "dash-btn-ghost" : "dx-btn-primary"
+              }
+              onClick={onNavigateToPractice}
             >
-              {showP2p ? "Showing P2P" : "Show P2P"}
+              {doneToday || restToday ? "Open practice" : "Start practice →"}
+            </button>
+            {deck.due > 0 && (
+              <button className="dash-btn-ghost" onClick={onNavigateToPractice}>
+                Review {deck.due} due
+              </button>
+            )}
+            {!weekdayRest && (skippedToday || !doneToday) && (
+              <button className="dx-link-btn" onClick={toggleSkipToday}>
+                {skippedToday ? "Undo skip" : "Skip today"}
+              </button>
+            )}
+          </div>
+          {behind > 0 && onNavigateToChecklist && (
+            <button
+              className="dx-link-btn dx-hero-behind"
+              onClick={onNavigateToChecklist}
+            >
+              {behind} thing{behind === 1 ? "" : "s"} open from the past week ·
+              Catch up →
             </button>
           )}
+          <div className="dx-hero-meta" style={{ marginTop: 14 }}>
+            Prep began {fmt(startDate, true)}
+          </div>
         </div>
 
-        {validWeaknesses.length === 0 ? (
+        <TickRing daysLeft={daysToBoard ?? RING_DAYS}>
+          <div className="dx-ring-value">
+            {daysToBoard === null ? "—" : Math.max(0, daysToBoard)}
+          </div>
+          <div className="dx-ring-label">days to CBLEL</div>
+          <div className="dx-ring-date">
+            {examMs ? formatMilestoneDate(examMs) : "Set your exam date"}
+          </div>
+        </TickRing>
+      </section>
+
+      {/* ── stat strip ── */}
+      <section className="dx-stats" aria-label="Key numbers">
+        <div
+          className={`dx-stat${!doneToday && !restToday ? " clickable" : ""}`}
+          onClick={!doneToday && !restToday ? onNavigateToPractice : undefined}
+          role={!doneToday && !restToday ? "button" : undefined}
+          tabIndex={!doneToday && !restToday ? 0 : undefined}
+        >
+          <div className="dx-stat-label">Study streak</div>
           <div
+            className="dx-stat-value"
+            style={{ opacity: doneToday || restToday ? 1 : 0.45 }}
+          >
+            {doneToday || restToday ? streak : 0}
+            <span>d</span>
+          </div>
+          <div className="dx-stat-sub">
+            {doneToday || restToday
+              ? streak > 0
+                ? "Keep going"
+                : "Start today"
+              : "Log an exam to keep it"}
+          </div>
+        </div>
+        <div className="dx-stat">
+          <div className="dx-stat-label">Days completed</div>
+          <div className="dx-stat-value">
+            {studyStats.completed}
+            <span>/{studyStats.total}</span>
+          </div>
+          <div className="dx-stat-sub">{completionRate}% full completion</div>
+        </div>
+        <div className="dx-stat">
+          <div className="dx-stat-label">Latest score</div>
+          <div
+            className="dx-stat-value"
             style={{
-              fontSize: "calc(12px * var(--scale, 1))",
-              color: "var(--ink-muted)",
-              textAlign: "center",
-              padding: "16px 0",
+              color: latestScore !== null ? bandColor(latestScore) : undefined,
             }}
           >
-            Not enough exam data to determine weaknesses yet. Take an exam!
+            {latestScore ?? "—"}
           </div>
-        ) : (
-          <div className="dashboard-split-layout">
-            {/* Left: Bar Chart */}
-            <div className="dashboard-split-left">
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "flex-end",
-                  height: 160,
-                  gap: "calc(2% + 4px)",
-                }}
-              >
-                {weaknesses.slice(0, 6).map((w) => {
-                  const hasData = w.score !== null;
-                  return (
-                    <div
-                      key={w.short}
-                      style={{
-                        flex: 1,
-                        display: "flex",
-                        flexDirection: "column",
-                        alignItems: "center",
-                        height: "100%",
-                        opacity: hasData ? 1 : 0.3,
-                      }}
-                    >
-                      <div
-                        style={{
-                          flex: 1,
-                          display: "flex",
-                          alignItems: "flex-end",
-                          width: "100%",
-                          padding: "0 4px",
-                          position: "relative",
-                        }}
-                      >
-                        {/* 75% threshold line */}
-                        <div
-                          style={{
-                            position: "absolute",
-                            left: 0,
-                            right: 0,
-                            bottom: "75%",
-                            height: 1,
-                            background: "var(--accent)",
-                            opacity: 0.3,
-                            zIndex: 0,
-                          }}
-                        />
-                        {/* 50% threshold line */}
-                        <div
-                          style={{
-                            position: "absolute",
-                            left: 0,
-                            right: 0,
-                            bottom: "50%",
-                            height: 1,
-                            background: "var(--red)",
-                            opacity: 0.3,
-                            zIndex: 0,
-                          }}
-                        />
+          <div className="dx-stat-sub">
+            {avgScore !== null
+              ? `avg ${avgScore} · best ${bestScore}`
+              : "No scores yet"}
+          </div>
+        </div>
+        <div className="dx-stat">
+          <div className="dx-stat-label">Weighted average</div>
+          <div
+            className="dx-stat-value"
+            style={{
+              color:
+                weightedAvg !== null ? subjectFill(weightedAvg) : undefined,
+            }}
+          >
+            {weightedAvg ?? "—"}
+          </div>
+          <div className="dx-stat-sub">
+            {covered.length}/{subjects.length} subjects covered
+          </div>
+        </div>
+      </section>
 
-                        {hasData && (
+      {/* ── trend + week ── */}
+      <div className="dx-grid">
+        <section>
+          <div className="dx-section-head">
+            <div className="sinag-section-label">Mock exam scores</div>
+            <div className="dx-pills" role="group" aria-label="Range">
+              {([30, 90] as const).map((r) => (
+                <button
+                  key={r}
+                  className={range === r ? "active" : ""}
+                  onClick={() => setRange(r)}
+                >
+                  {r}D
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="dx-panel">
+            <TrendChart scores={scores} onEmptyAction={onNavigateToPractice} />
+            {scores.length > 0 && (
+              <div className="dx-panel-foot">
+                <span>
+                  Avg <strong>{avgScore}</strong>
+                </span>
+                <span>
+                  Best <strong>{bestScore}</strong>
+                </span>
+                <span>
+                  Exams <strong>{scores.length}</strong>
+                </span>
+              </div>
+            )}
+          </div>
+        </section>
+
+        <section>
+          <div className="dx-section-head">
+            <div className="sinag-section-label">{weekLabel}</div>
+            <div className="dx-week-nav">
+              <button
+                className="icon-btn"
+                aria-label="Previous week"
+                onClick={() => setWeekOffset((w) => w - 1)}
+              >
+                ←
+              </button>
+              {weekOffset !== 0 && (
+                <button
+                  className="dash-btn-ghost dx-today-btn"
+                  onClick={() => setWeekOffset(0)}
+                >
+                  Today
+                </button>
+              )}
+              <button
+                className="icon-btn"
+                aria-label="Next week"
+                onClick={() => setWeekOffset((w) => w + 1)}
+              >
+                →
+              </button>
+            </div>
+          </div>
+          <div className="dx-panel dx-panel-flush">
+            <WeekList
+              weekOffset={weekOffset}
+              startDateStr={startDateStr}
+              subjects={subjects}
+              cycleLength={cycleLength}
+              studyDays={studyDays}
+            />
+          </div>
+        </section>
+      </div>
+
+      {/* ── subjects + milestones ── */}
+      <div className="dx-grid">
+        <section>
+          <div className="dx-section-head">
+            <div className="sinag-section-label">Subject performance</div>
+            <div className="dx-legend">
+              <i /> 75 pass mark
+            </div>
+          </div>
+          <div className="dx-panel">
+            {covered.length === 0 ? (
+              <div className="dx-empty">
+                <div className="dx-empty-title">Nothing to rank yet</div>
+                <p>
+                  Save an exam result and each subject will be scored against
+                  the 75 pass mark.
+                </p>
+                <button
+                  className="dash-btn-ghost"
+                  onClick={onNavigateToPractice}
+                >
+                  Take an exam
+                </button>
+              </div>
+            ) : (
+              <>
+                {lowest && (
+                  <div
+                    className={`dash-focus-callout${(lowest.score as number) < 50 ? " danger" : ""}`}
+                    style={{ marginBottom: 20 }}
+                  >
+                    <strong>Focus: {lowest.short}.</strong>{" "}
+                    {(lowest.score as number) < 50
+                      ? `It sits at ${lowest.score}%, below the 50% risk line. Review it before your next mock.`
+                      : (lowest.score as number) < 75
+                        ? `Lowest at ${lowest.score}%. Give it extra time to reach the 75 pass mark.`
+                        : `Even your weakest subject clears 75 (${lowest.score}%). Keep it steady.`}
+                  </div>
+                )}
+                <div className="dx-subjects">
+                  {ranked.map((s) => (
+                    <div key={s.short} className="dx-subject">
+                      <div className="dx-subject-top">
+                        <div className="dx-subject-name">
+                          <strong>{s.short}</strong>
+                          <span>{s.name}</span>
+                        </div>
+                        <div
+                          className="dx-subject-score"
+                          style={{
+                            color:
+                              s.score !== null
+                                ? subjectFill(s.score)
+                                : "var(--ink-faint)",
+                          }}
+                        >
+                          {s.score ?? "—"}
+                        </div>
+                      </div>
+                      <div className="dx-subject-track">
+                        {s.score !== null && (
                           <div
+                            className="dx-subject-fill"
                             style={{
-                              width: "100%",
-                              height: `${w.score}%`,
-                              background:
-                                w.score < 50
-                                  ? "var(--red)"
-                                  : w.score < 75
-                                    ? "var(--accent)"
-                                    : "var(--blue)",
-                              borderRadius: "4px 4px 0 0",
-                              transition: "height 0.5s ease",
-                              zIndex: 1,
+                              width: `${s.score}%`,
+                              background: subjectFill(s.score),
                             }}
                           />
                         )}
+                        <span className="dx-subject-mark" />
                       </div>
-                      <div
-                        style={{
-                          fontSize: "calc(10px * var(--scale, 1))",
-                          fontWeight: 500,
-                          color: "var(--ink)",
-                          marginTop: 8,
-                          textAlign: "center",
-                        }}
-                      >
-                        {w.short}
-                      </div>
-                      <div
-                        style={{
-                          fontSize: "calc(9px * var(--scale, 1))",
-                          color: "var(--ink-muted)",
-                          marginTop: 2,
-                        }}
-                      >
-                        {hasData ? `${w.score}%` : "—"}
+                      <div className="dx-subject-meta">
+                        {s.count > 0
+                          ? `${s.count} exam${s.count > 1 ? "s" : ""}`
+                          : "No exams yet"}
+                        {s.weight > 0 && ` · ${s.weight}% of board`}
                       </div>
                     </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Right: Info & GWA */}
-            <div
-              className="dashboard-split-right"
-              style={{ display: "flex", flexDirection: "column", gap: 16 }}
-            >
-              {/* Top half: Horizontal GWA Bar */}
-              <div>
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "baseline",
-                    marginBottom: 6,
-                  }}
-                >
-                  <span
-                    style={{
-                      fontSize: "calc(12px * var(--scale, 1))",
-                      fontWeight: 500,
-                      color: "var(--ink)",
-                    }}
-                  >
-                    Estimated GWA
-                  </span>
-                  <span
-                    style={{
-                      fontSize: "calc(16px * var(--scale, 1))",
-                      fontFamily: "var(--font-display)",
-                      color:
-                        totalGWA !== null && totalGWA >= 75
-                          ? "var(--green)"
-                          : "var(--accent)",
-                    }}
-                  >
-                    {totalGWA !== null ? `${totalGWA}%` : "—"}
-                  </span>
+                  ))}
                 </div>
+              </>
+            )}
+          </div>
+        </section>
+
+        <section>
+          <div className="dx-section-head">
+            <div className="sinag-section-label">Milestones</div>
+          </div>
+          <div className="dx-panel dx-panel-flush">
+            {milestones.map((m) => {
+              const st = milestoneStatus(m);
+              const done = st.state === "done";
+              const unset = st.state === "unset";
+              return (
                 <div
-                  style={{
-                    height: 8,
-                    background: "var(--cream-dark)",
-                    borderRadius: 4,
-                    position: "relative",
-                    overflow: "hidden",
-                  }}
+                  key={m.id}
+                  className={`dx-milestone${done ? " done" : ""}`}
                 >
-                  {/* 75% threshold line */}
-                  <div
+                  <span
+                    className="dx-milestone-dot"
                     style={{
-                      position: "absolute",
-                      left: "75%",
-                      top: 0,
-                      bottom: 0,
-                      width: 1,
-                      background: "var(--accent)",
-                      opacity: 0.5,
-                      zIndex: 2,
+                      background:
+                        done || unset ? "var(--cream-border)" : m.color,
                     }}
                   />
-
-                  {totalGWA !== null && (
-                    <div
-                      style={{
-                        height: "100%",
-                        width: `${totalGWA}%`,
-                        background:
-                          totalGWA < 75 ? "var(--accent)" : "var(--green)",
-                        borderRadius: 4,
-                        transition: "width 0.5s ease",
-                        zIndex: 1,
-                      }}
-                    />
-                  )}
+                  <div className="dx-milestone-main">
+                    <div className="dx-milestone-label">
+                      {m.label}
+                      {m.id === nextMilestoneId && (
+                        <span className="dash-badge dash-badge-moderate">
+                          Next
+                        </span>
+                      )}
+                    </div>
+                    <div className="dx-milestone-date">
+                      {unset
+                        ? "Not set · add it under Milestones"
+                        : formatMilestoneDate(m)}
+                    </div>
+                  </div>
+                  <div
+                    className="dx-milestone-count"
+                    style={{
+                      color: done || unset ? "var(--ink-faint)" : m.color,
+                      fontSize: unset
+                        ? "calc(14px * var(--scale, 1))"
+                        : undefined,
+                    }}
+                  >
+                    {done ? "✓" : st.label}
+                  </div>
                 </div>
-                <div
-                  style={{
-                    fontSize: "calc(10px * var(--scale, 1))",
-                    color: "var(--ink-faint)",
-                    marginTop: 4,
-                  }}
-                >
-                  Target: 75% to pass
-                </div>
-              </div>
-
-              {/* Bottom half: Focus Area */}
-              <div
-                style={{
-                  background:
-                    lowestSubject?.score !== undefined &&
-                    lowestSubject.score < 50
-                      ? "var(--red-bg)"
-                      : "var(--accent-bg)",
-                  padding: 12,
-                  borderRadius: "var(--radius-sm)",
-                  flex: 1,
-                }}
-              >
-                <div
-                  style={{
-                    fontSize: "calc(11px * var(--scale, 1))",
-                    color:
-                      lowestSubject?.score !== undefined &&
-                      lowestSubject.score < 50
-                        ? "var(--red)"
-                        : "var(--accent)",
-                    fontWeight: 500,
-                    marginBottom: 6,
-                  }}
-                >
-                  Focus Area
-                </div>
-                <div
-                  style={{
-                    fontSize: "calc(12px * var(--scale, 1))",
-                    color: "var(--ink)",
-                    lineHeight: 1.4,
-                  }}
-                >
-                  {showP2p
-                    ? (() => {
-                        const lowerCount = p2pWeaknesses.filter(
-                          (w) =>
-                            w.preScore !== null &&
-                            w.postScore !== null &&
-                            w.postScore < w.preScore,
-                        ).length;
-                        if (lowerCount > 0) {
-                          return "You scored a lower number than your pre-exam in some subjects. Consider studying more on those.";
-                        }
-                        return "Great job, your post-exam scores show improvement or consistency!";
-                      })()
-                    : lowestSubject?.score !== undefined &&
-                        lowestSubject.score < 50
-                      ? `Warning: ${lowestSubject.short} is below 50%. You must review this subject to avoid failing the exam.`
-                      : `Your lowest score is in ${lowestSubject?.short} (${lowestSubject?.score}%). Consider dedicating more time here.`}
-                </div>
-              </div>
-            </div>
+              );
+            })}
           </div>
-        )}
+        </section>
       </div>
 
-      {/* milestones */}
-      <div
-        style={{
-          background: "var(--cream)",
-          border: "1px solid var(--cream-border)",
-          borderRadius: "var(--radius)",
-          padding: "14px 16px",
-          marginBottom: 16,
-        }}
-      >
-        <div
-          style={{
-            fontSize: "calc(13px * var(--scale, 1))",
-            fontWeight: 500,
-            color: "var(--ink)",
-            marginBottom: 12,
-          }}
-        >
-          Milestones
-        </div>
-        <div className="dashboard-stats-grid-4" style={{ gap: 8 }}>
-          {milestones.map((m) => {
-            const isDateRange =
-              m.dateStr.includes("-") && isNaN(Date.parse(m.dateStr));
-            const days = isDateRange ? 0 : getDaysUntil(new Date(m.dateStr));
-            const done = !isDateRange && days < 0;
-            return (
-              <div
-                key={m.id}
-                style={{
-                  padding: "10px 12px",
-                  background: done ? "var(--cream-dark)" : m.bg,
-                  borderRadius: "var(--radius-sm)",
-                  opacity: done ? 0.6 : 1,
-                }}
-              >
-                <div
-                  style={{
-                    fontSize: "calc(11px * var(--scale, 1))",
-                    fontWeight: 500,
-                    color: done ? "var(--ink-faint)" : m.color,
-                    marginBottom: 4,
-                  }}
-                >
-                  {m.label}
-                </div>
-                <div
-                  style={{
-                    fontFamily: "var(--font-display)",
-                    fontSize: "calc(20px * var(--scale, 1))",
-                    color: done ? "var(--ink-faint)" : m.color,
-                  }}
-                >
-                  {isDateRange
-                    ? "Ongoing"
-                    : done
-                      ? "✓"
-                      : days === 0
-                        ? "Today"
-                        : `${days}d`}
-                </div>
-                <div
-                  style={{
-                    fontSize: "calc(10px * var(--scale, 1))",
-                    color: done ? "var(--ink-faint)" : m.color,
-                    marginTop: 2,
-                    opacity: 0.8,
-                    whiteSpace: "nowrap",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                  }}
-                >
-                  {isDateRange
-                    ? m.dateStr
-                    : new Date(m.dateStr).toLocaleDateString("en-PH", {
-                        month: "short",
-                        day: "numeric",
-                      })}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* weekly overview */}
-      <div
-        style={{
-          background: "var(--cream)",
-          border: "1px solid var(--cream-border)",
-          borderRadius: "var(--radius)",
-          padding: "14px 16px",
-          marginBottom: 4,
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            marginBottom: 12,
-          }}
-        >
-          <span
-            style={{
-              fontSize: "calc(13px * var(--scale, 1))",
-              fontWeight: 500,
-              color: "var(--ink)",
-            }}
-          >
-            {weekOffset === 0
-              ? "This week"
-              : weekOffset === -1
-                ? "Last week"
-                : weekOffset === 1
-                  ? "Next week"
-                  : `Week ${weekOffset > 0 ? "+" : ""}${weekOffset}`}
-          </span>
-          <div style={{ display: "flex", gap: 6 }}>
-            <button
-              onClick={() => setWeekOffset((w) => w - 1)}
-              style={smallBtn}
-            >
-              ←
-            </button>
-            {weekOffset !== 0 && (
-              <button
-                onClick={() => setWeekOffset(0)}
-                style={{
-                  ...smallBtn,
-                  fontSize: "calc(10px * var(--scale, 1))",
-                  width: 50,
-                }}
-              >
-                Today
-              </button>
-            )}
-            <button
-              onClick={() => setWeekOffset((w) => w + 1)}
-              style={smallBtn}
-            >
-              →
-            </button>
-          </div>
-        </div>
-        <WeeklyOverview
-          weekOffset={weekOffset}
-          startDateStr={startDateStr}
-          subjects={subjects}
-          cycleLength={cycleLength}
-          studyDays={studyDays}
-        />
-        <div
-          style={{ display: "flex", gap: 12, marginTop: 10, flexWrap: "wrap" }}
-        >
-          {[
-            {
-              bg: "var(--blue-bg)",
-              color: "var(--blue)",
-              label: "Board subject",
-            },
-            {
-              bg: "var(--green-bg)",
-              color: "var(--green)",
-              label: "Score: 90+",
-            },
-            {
-              bg: "var(--blue-bg)",
-              color: "var(--blue)",
-              label: "Score: 75-89",
-            },
-          ].map((l) => (
-            <div
-              key={l.label}
-              style={{ display: "flex", alignItems: "center", gap: 5 }}
-            >
-              <div
-                style={{
-                  width: 8,
-                  height: 8,
-                  borderRadius: 2,
-                  background: l.bg,
-                  border: `1px solid ${l.color}`,
-                }}
-              />
-              <span
-                style={{
-                  fontSize: "calc(10px * var(--scale, 1))",
-                  color: "var(--ink-faint)",
-                }}
-              >
-                {l.label}
-              </span>
-            </div>
-          ))}
-        </div>
-      </div>
+      {/* ── quote ── */}
+      <figure className="dx-quote">
+        <blockquote>“{quote.text}”</blockquote>
+        <figcaption>— {quote.author}</figcaption>
+      </figure>
     </div>
   );
 }
-
-const smallBtn: React.CSSProperties = {
-  width: 28,
-  height: 28,
-  borderRadius: "var(--radius-sm)",
-  border: "1px solid var(--cream-border)",
-  background: "var(--cream)",
-  cursor: "pointer",
-  fontSize: "calc(12px * var(--scale, 1))",
-  color: "var(--ink-muted)",
-  display: "flex",
-  alignItems: "center",
-  justifyContent: "center",
-  fontFamily: "var(--font-body)",
-};

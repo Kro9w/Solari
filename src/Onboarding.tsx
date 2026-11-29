@@ -1,5 +1,15 @@
 import { useState } from "react";
 import { DEFAULT_SUBJECTS } from "./App";
+import { YearPicker } from "./components/YearPicker";
+import { TrackingExplainer } from "./components/TrackingExplainer";
+import {
+  defaultExamDates,
+  describeTimeAway,
+  examYearBounds,
+  formatMilestoneDate,
+  parseDateStr,
+  suggestedExamYear,
+} from "./utils/milestones";
 
 export default function Onboarding({
   onComplete,
@@ -9,6 +19,7 @@ export default function Onboarding({
     subjects: typeof DEFAULT_SUBJECTS,
     cycleLength: number,
     studyDays: number[],
+    examYear: number,
   ) => void;
 }) {
   const [step, setStep] = useState(1);
@@ -16,6 +27,10 @@ export default function Onboarding({
   const [subjects, setSubjects] = useState(DEFAULT_SUBJECTS);
   const [cycleLength, setCycleLength] = useState(6);
   const [studyDays, setStudyDays] = useState([1, 2, 3, 4, 5, 6]); // Mon-Sat
+  const { min: minYear, max: maxYear } = examYearBounds();
+  const [examYear, setExamYear] = useState(suggestedExamYear());
+  const defaultExam = defaultExamDates(examYear);
+  const examStart = parseDateStr(defaultExam.start) as Date;
 
   function moveUp(idx: number) {
     if (idx === 0) return;
@@ -46,7 +61,7 @@ export default function Onboarding({
 
   function finish() {
     if (!name.trim()) return;
-    onComplete(name.trim(), subjects, cycleLength, studyDays);
+    onComplete(name.trim(), subjects, cycleLength, studyDays, examYear);
   }
 
   const DAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -73,7 +88,7 @@ export default function Onboarding({
               marginBottom: 8,
             }}
           >
-            CBLEL Review Companion
+            SOLARI App
           </div>
           <div
             style={{
@@ -82,6 +97,43 @@ export default function Onboarding({
             }}
           >
             The Licensed Librarian Roadmap
+          </div>
+        </div>
+
+        {/* progress */}
+        <div style={{ marginBottom: 16 }}>
+          <div
+            style={{
+              display: "flex",
+              gap: 6,
+              marginBottom: 8,
+            }}
+            aria-hidden="true"
+          >
+            {[1, 2, 3, 4, 5].map((n) => (
+              <div
+                key={n}
+                style={{
+                  flex: 1,
+                  height: 3,
+                  borderRadius: 2,
+                  background:
+                    n <= step ? "var(--accent)" : "var(--cream-border)",
+                  transition: "background 0.3s ease",
+                }}
+              />
+            ))}
+          </div>
+          <div
+            style={{
+              fontSize: "calc(11px * var(--scale, 1))",
+              letterSpacing: "0.14em",
+              textTransform: "uppercase",
+              fontWeight: 600,
+              color: "var(--accent)",
+            }}
+          >
+            Step {step} of 5
           </div>
         </div>
 
@@ -105,6 +157,7 @@ export default function Onboarding({
               Welcome, Future Librarian!
             </div>
             <input
+              className="sinag-input"
               autoFocus
               value={name}
               onChange={(e) => setName(e.target.value)}
@@ -112,17 +165,19 @@ export default function Onboarding({
               placeholder="What's your name?"
               style={{
                 width: "100%",
-                padding: "12px 16px",
+                padding: "12px 2px",
                 fontSize: "calc(16px * var(--scale, 1))",
-                borderRadius: "var(--radius-sm)",
-                border: "1px solid var(--cream-border)",
-                background: "var(--cream)",
+                borderRadius: 0,
+                border: "none",
+                borderBottom: "1px solid var(--cream-border)",
+                background: "transparent",
                 color: "var(--ink)",
                 fontFamily: "var(--font-body)",
                 outline: "none",
-                marginBottom: 16,
+                marginBottom: 24,
               }}
             />
+
             <button
               onClick={() => name.trim() && setStep(2)}
               disabled={!name.trim()}
@@ -133,8 +188,8 @@ export default function Onboarding({
                 fontWeight: 500,
                 borderRadius: "var(--radius-sm)",
                 border: "none",
-                background: "var(--accent)",
-                color: "white",
+                background: "var(--ink)",
+                color: "var(--cream)",
                 cursor: name.trim() ? "pointer" : "default",
                 opacity: name.trim() ? 1 : 0.5,
                 fontFamily: "var(--font-body)",
@@ -146,6 +201,115 @@ export default function Onboarding({
         )}
 
         {step === 2 && (
+          <div
+            style={{
+              background: "var(--cream-dark)",
+              borderRadius: "var(--radius)",
+              padding: 24,
+              border: "1px solid var(--cream-border)",
+            }}
+          >
+            <div
+              style={{
+                fontSize: "calc(16px * var(--scale, 1))",
+                fontWeight: 500,
+                marginBottom: 6,
+                textAlign: "center",
+              }}
+            >
+              Nice to meet you, {name.trim()}.
+            </div>
+            <div
+              style={{
+                fontSize: "calc(13px * var(--scale, 1))",
+                color: "var(--ink-muted)",
+                marginBottom: 24,
+                textAlign: "center",
+              }}
+            >
+              In what year will you take the CBLEL?
+            </div>
+
+            <YearPicker
+              value={examYear}
+              min={minYear}
+              max={maxYear}
+              onChange={setExamYear}
+            />
+
+            <div
+              style={{
+                textAlign: "center",
+                fontSize: "calc(12px * var(--scale, 1))",
+                color: "var(--ink-faint)",
+                margin: "12px 0 20px",
+              }}
+            >
+              That’s {describeTimeAway(examStart)} from now.
+            </div>
+
+            <div
+              style={{
+                borderLeft: "3px solid var(--accent)",
+                background: "var(--accent-bg)",
+                padding: "10px 14px",
+                fontSize: "calc(12px * var(--scale, 1))",
+                lineHeight: 1.5,
+                color: "var(--ink)",
+                marginBottom: 20,
+              }}
+            >
+              We’ll start from the first Monday &amp; Tuesday of September:{" "}
+              <strong>
+                {formatMilestoneDate({
+                  dateStr: defaultExam.start,
+                  endDateStr: defaultExam.end,
+                })}
+              </strong>
+              . The app can’t predict the exact exam date, so please edit it
+              under Milestones whenever the official schedule is announced.
+            </div>
+
+            <div style={{ display: "flex", gap: 12 }}>
+              <button
+                onClick={() => setStep(1)}
+                style={{
+                  flex: 1,
+                  padding: "12px",
+                  fontSize: "calc(15px * var(--scale, 1))",
+                  fontWeight: 500,
+                  borderRadius: "var(--radius-sm)",
+                  border: "1px solid var(--cream-border)",
+                  background: "var(--cream)",
+                  color: "var(--ink-muted)",
+                  cursor: "pointer",
+                  fontFamily: "var(--font-body)",
+                }}
+              >
+                Back
+              </button>
+              <button
+                onClick={() => setStep(3)}
+                style={{
+                  flex: 2,
+                  padding: "12px",
+                  fontSize: "calc(15px * var(--scale, 1))",
+                  fontWeight: 500,
+                  borderRadius: "var(--radius-sm)",
+                  border: "none",
+                  background: "var(--ink)",
+                  color: "var(--cream)",
+                  cursor: "pointer",
+                  fontFamily: "var(--font-body)",
+                }}
+              >
+                Continue
+              </button>
+            </div>
+          </div>
+        )}
+
+        {step === 3 && (
           <div
             style={{
               background: "var(--cream-dark)",
@@ -266,7 +430,7 @@ export default function Onboarding({
 
             <div style={{ display: "flex", gap: 12 }}>
               <button
-                onClick={() => setStep(1)}
+                onClick={() => setStep(2)}
                 style={{
                   flex: 1,
                   padding: "12px",
@@ -283,7 +447,7 @@ export default function Onboarding({
                 Back
               </button>
               <button
-                onClick={() => setStep(3)}
+                onClick={() => setStep(4)}
                 style={{
                   flex: 2,
                   padding: "12px",
@@ -291,8 +455,8 @@ export default function Onboarding({
                   fontWeight: 500,
                   borderRadius: "var(--radius-sm)",
                   border: "none",
-                  background: "var(--accent)",
-                  color: "white",
+                  background: "var(--ink)",
+                  color: "var(--cream)",
                   cursor: "pointer",
                   fontFamily: "var(--font-body)",
                 }}
@@ -303,7 +467,7 @@ export default function Onboarding({
           </div>
         )}
 
-        {step === 3 && (
+        {step === 4 && (
           <div
             style={{
               background: "var(--cream-dark)",
@@ -386,6 +550,7 @@ export default function Onboarding({
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
                 <input
+                  className="sinag-input"
                   type="number"
                   min="1"
                   max="30"
@@ -397,9 +562,10 @@ export default function Onboarding({
                     width: 80,
                     padding: "10px",
                     fontSize: "calc(14px * var(--scale, 1))",
-                    borderRadius: "var(--radius-sm)",
-                    border: "1px solid var(--cream-border)",
-                    background: "var(--cream)",
+                    borderRadius: 0,
+                    border: "none",
+                    borderBottom: "1px solid var(--cream-border)",
+                    background: "transparent",
                     color: "var(--ink)",
                     fontFamily: "var(--font-body)",
                     outline: "none",
@@ -418,7 +584,78 @@ export default function Onboarding({
 
             <div style={{ display: "flex", gap: 12 }}>
               <button
-                onClick={() => setStep(2)}
+                onClick={() => setStep(3)}
+                style={{
+                  flex: 1,
+                  padding: "12px",
+                  fontSize: "calc(15px * var(--scale, 1))",
+                  fontWeight: 500,
+                  borderRadius: "var(--radius-sm)",
+                  border: "1px solid var(--cream-border)",
+                  background: "var(--cream)",
+                  color: "var(--ink-muted)",
+                  cursor: "pointer",
+                  fontFamily: "var(--font-body)",
+                }}
+              >
+                Back
+              </button>
+              <button
+                onClick={() => setStep(5)}
+                style={{
+                  flex: 2,
+                  padding: "12px",
+                  fontSize: "calc(15px * var(--scale, 1))",
+                  fontWeight: 500,
+                  borderRadius: "var(--radius-sm)",
+                  border: "none",
+                  background: "var(--ink)",
+                  color: "var(--cream)",
+                  cursor: "pointer",
+                  fontFamily: "var(--font-body)",
+                }}
+              >
+                Continue
+              </button>
+            </div>
+          </div>
+        )}
+
+        {step === 5 && (
+          <div
+            style={{
+              background: "var(--cream-dark)",
+              borderRadius: "var(--radius)",
+              padding: 24,
+              border: "1px solid var(--cream-border)",
+            }}
+          >
+            <div
+              style={{
+                fontFamily: "var(--font-display)",
+                fontSize: "calc(22px * var(--scale, 1))",
+                marginBottom: 4,
+                textAlign: "center",
+              }}
+            >
+              How your progress is tracked
+            </div>
+            <div
+              style={{
+                fontSize: "calc(13px * var(--scale, 1))",
+                color: "var(--ink-muted)",
+                marginBottom: 20,
+                textAlign: "center",
+              }}
+            >
+              What the numbers on your dashboard mean.
+            </div>
+
+            <TrackingExplainer />
+
+            <div style={{ display: "flex", gap: 12, marginTop: 24 }}>
+              <button
+                onClick={() => setStep(4)}
                 style={{
                   flex: 1,
                   padding: "12px",
@@ -443,8 +680,8 @@ export default function Onboarding({
                   fontWeight: 500,
                   borderRadius: "var(--radius-sm)",
                   border: "none",
-                  background: "var(--accent)",
-                  color: "white",
+                  background: "var(--ink)",
+                  color: "var(--cream)",
                   cursor: "pointer",
                   fontFamily: "var(--font-body)",
                 }}

@@ -249,8 +249,8 @@ export default function TourOverlay({ onDismiss }: { onDismiss: () => void }) {
               fontWeight: 500,
               borderRadius: "var(--radius-sm)",
               border: "none",
-              background: "var(--accent)",
-              color: "white",
+              background: "var(--ink)",
+              color: "var(--cream)",
               cursor: "pointer",
               fontFamily: "var(--font-body)",
             }}

@@ -1,6 +1,5 @@
 import { useState, useEffect } from "react";
 import Dashboard from "./Dashboard";
-import P2pAdmin from "./P2pAdmin";
 import MockExam from "./MockExam";
 import Onboarding from "./Onboarding";
 import TourOverlay from "./TourOverlay";
@@ -10,31 +9,37 @@ import { MoreSheet } from "./components/MoreSheet";
 import { SettingsPage } from "./components/SettingsPage";
 import { StudyFeed } from "./components/StudyFeed";
 import { AutoUpdater } from "./components/AutoUpdater";
-import { loadJSON, saveJSON } from "./utils/storage";
+import { loadJSON, saveJSON, STORAGE_ERROR_EVENT } from "./utils/storage";
 import packageJson from "../package.json";
+import { MilestoneModal } from "./components/MilestoneModal";
+import { isSkipped, setSkipped } from "./utils/skipDays";
+import {
+  openTasks,
+  moveTaskToToday,
+  missedStudyDays,
+  type OpenTask,
+} from "./utils/catchUp";
+import {
+  type MilestoneData,
+  buildDefaultMilestones,
+  dropStaleRegistration,
+  suggestedExamYear,
+  parseDateStr,
+  formatMilestoneDate,
+  milestoneStatus,
+} from "./utils/milestones";
 
-// ── default milestones
-const DEFAULT_MILESTONES = [
-  {
-    id: "registration",
-    label: "Board Registration",
-    dateStr: "June 05 - August 04",
-    color: "var(--green)",
-    bg: "var(--green-bg)",
-  },
-  {
-    id: "exam",
-    label: "CBLEL Exam",
-    dateStr: "2026-09-03",
-    color: "var(--accent)",
-    bg: "var(--accent-bg)",
-  },
-];
-
-export type MilestoneData = (typeof DEFAULT_MILESTONES)[number];
+// ── milestones (no hardcoded dates: the exam year comes from onboarding)
+export type { MilestoneData };
 
 function loadMilestones(): MilestoneData[] {
-  return loadJSON("milestones", DEFAULT_MILESTONES);
+  const saved = loadJSON<MilestoneData[] | null>("milestones", null);
+  // Existing users who never edited a date have nothing stored; derive a
+  // default from the next upcoming September instead of a fixed year.
+  const kept = saved ? dropStaleRegistration(saved) : [];
+  return kept.some((m) => m.id === "exam")
+    ? kept
+    : buildDefaultMilestones(suggestedExamYear());
 }
 function saveMilestones(ms: MilestoneData[]) {
   saveJSON("milestones", ms);
@@ -305,6 +310,8 @@ export default function App() {
 
   const [today] = useState(() => new Date());
   const [viewDate, setViewDate] = useState(() => new Date());
+  // bumps to re-render after a skip / catch-up action (state lives in storage)
+  const [, setCatchTick] = useState(0);
   const [checks, setChecks] = useState<Record<string, boolean>>({});
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [touchStartX, setTouchStartX] = useState<number | null>(null);
@@ -377,6 +384,12 @@ export default function App() {
   const [newTaskNote, setNewTaskNote] = useState("");
   const [showAddTask, setShowAddTask] = useState(false);
   const [tourSeen, setTourSeen] = useState(() => loadJSON("tourSeen", false));
+  const [storageAlert, setStorageAlert] = useState(false);
+  useEffect(() => {
+    const onFail = () => setStorageAlert(true);
+    window.addEventListener(STORAGE_ERROR_EVENT, onFail);
+    return () => window.removeEventListener(STORAGE_ERROR_EVENT, onFail);
+  }, []);
 
   const [mobileSettingsOpen, setMobileSettingsOpen] = useState(false);
 
@@ -569,28 +582,33 @@ export default function App() {
     });
   }
 
-  function updateMilestoneDate(id: string, dateStr: string) {
+  function updateMilestoneDate(
+    id: string,
+    dateStr: string,
+    endDateStr?: string,
+  ) {
     if (!dateStr) return;
-    const next = milestones.map((m) => (m.id === id ? { ...m, dateStr } : m));
+    const next = milestones.map((m) =>
+      m.id === id ? { ...m, dateStr, endDateStr } : m,
+    );
     setMilestones(next);
     saveMilestones(next);
     setEditingMilestone(null);
   }
 
-  // Simple router logic for hidden admin page since we don't use React Router
-  const path = window.location.pathname;
-  // Tauri hash mode workaround or vite route bypass
-  if (
-    path.includes("p2p-admin") ||
-    window.location.search.includes("p2p-admin")
-  ) {
-    return <P2pAdmin />;
-  }
-
   if (!userName || !startDateStr) {
     return (
       <Onboarding
-        onComplete={(name, newSubjects, newCycleLength, newStudyDays) => {
+        onComplete={(
+          name,
+          newSubjects,
+          newCycleLength,
+          newStudyDays,
+          examYear,
+        ) => {
+          const ms = buildDefaultMilestones(examYear);
+          setMilestones(ms);
+          saveMilestones(ms);
           setUserName(name);
           setSubjects(newSubjects);
           setCycleLength(newCycleLength);
@@ -663,8 +681,44 @@ export default function App() {
     studyDays,
   );
   const restDay = isRestDay(viewDate, studyDays);
-  const examMs = milestones.find((m) => m.id === "exam")!;
-  const examDate = new Date(examMs.dateStr);
+  const viewSkipped = !restDay && isSkipped(viewDate);
+
+  // ── skip days & catch-up
+  const startDay = new Date(startDateStr);
+  startDay.setHours(0, 0, 0, 0);
+  const viewDay = new Date(viewDate);
+  viewDay.setHours(0, 0, 0, 0);
+  const canSkipView = !restDay && viewDay >= startDay;
+  const showCatchUp = activeTab === "checklist" && isToday;
+  const openList = showCatchUp ? openTasks(today, startDay) : [];
+  const missedList = showCatchUp
+    ? missedStudyDays(today, startDay, studyDays)
+    : [];
+  const fmtShort = (d: Date) =>
+    d.toLocaleDateString("en-PH", {
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+    });
+
+  function toggleSkip(d: Date) {
+    setSkipped(d, !isSkipped(d));
+    setCatchTick((t) => t + 1);
+  }
+  function moveToToday(items: OpenTask[]) {
+    let moved = 0;
+    for (const item of items) if (moveTaskToToday(item, today)) moved++;
+    if (moved > 0) {
+      // today's list changed in storage; refresh what's on screen
+      setCustomTasks(loadJSON<ChecklistItem[]>(customKey(viewDate), []));
+      setCatchTick((t) => t + 1);
+    }
+  }
+  const examMs =
+    milestones.find((m) => m.id === "exam") ??
+    buildDefaultMilestones(suggestedExamYear())[1];
+  const examDate =
+    parseDateStr(examMs.dateStr) ?? new Date(suggestedExamYear(), 8, 1);
 
   return (
     <div
@@ -680,6 +734,46 @@ export default function App() {
         transition: "background 0.2s, color 0.2s",
       }}
     >
+      {storageAlert && (
+        <div
+          role="alert"
+          className="dash-banner dash-banner-error"
+          style={{
+            position: "fixed",
+            top: "calc(12px + env(safe-area-inset-top))",
+            left: "50%",
+            transform: "translateX(-50%)",
+            width: "min(560px, calc(100% - 24px))",
+            zIndex: 10000,
+            display: "flex",
+            alignItems: "center",
+            gap: 12,
+            boxShadow: "0 4px 12px rgba(0,0,0,0.15)",
+            border: "1px solid var(--red)",
+          }}
+        >
+          <div style={{ flex: 1 }}>
+            <strong>Your latest changes couldn’t be saved.</strong> Storage is
+            full or unavailable. Open Settings → App Data, export a backup, and
+            free up space.
+          </div>
+          <button
+            onClick={() => setStorageAlert(false)}
+            aria-label="Dismiss"
+            style={{
+              background: "none",
+              border: "none",
+              color: "var(--red)",
+              fontSize: 22,
+              lineHeight: 1,
+              cursor: "pointer",
+              padding: 0,
+            }}
+          >
+            &times;
+          </button>
+        </div>
+      )}
       <AutoUpdater
         show={showUpdateModal}
         latestRelease={latestRelease}
@@ -711,23 +805,36 @@ export default function App() {
               <div>
                 <div
                   style={{
+                    fontSize: "calc(11px * var(--scale, 1))",
+                    letterSpacing: "0.14em",
+                    textTransform: "uppercase",
+                    color: "var(--accent)",
+                    fontWeight: 600,
+                    marginBottom: 4,
+                  }}
+                >
+                  CBLEL {examDate.getFullYear()}
+                </div>
+                <div
+                  style={{
                     fontFamily: "var(--font-display)",
-                    fontSize: "calc(22px * var(--scale, 1))",
+                    fontSize: "calc(30px * var(--scale, 1))",
                     color: "var(--ink)",
-                    lineHeight: 1.2,
+                    lineHeight: 1.1,
                   }}
                 >
                   {userName}'s Boards
                 </div>
                 <div
                   style={{
-                    fontSize: "calc(12px * var(--scale, 1))",
+                    fontSize: "calc(11px * var(--scale, 1))",
+                    letterSpacing: "0.06em",
+                    textTransform: "uppercase",
                     color: "var(--ink-faint)",
-                    marginTop: 2,
+                    marginTop: 6,
                   }}
                 >
-                  CBLEL {examDate.getFullYear()} · The Licensed Librarian
-                  Roadmap
+                  The Licensed Librarian Roadmap
                 </div>
               </div>
             </div>
@@ -739,8 +846,8 @@ export default function App() {
                     fontSize: "calc(11px * var(--scale, 1))",
                     fontWeight: 500,
                     padding: "2px 8px",
-                    background: "var(--accent)",
-                    color: "white",
+                    background: "var(--ink)",
+                    color: "var(--cream)",
                     border: "none",
                     borderRadius: 4,
                     cursor: "pointer",
@@ -764,7 +871,7 @@ export default function App() {
                   {short}
                 </span>
               )}
-              {restDay && (
+              {(restDay || isSkipped(viewDate)) && (
                 <span
                   style={{
                     fontSize: "calc(11px * var(--scale, 1))",
@@ -775,7 +882,7 @@ export default function App() {
                     borderRadius: 4,
                   }}
                 >
-                  Rest day
+                  {restDay ? "Rest day" : "Skipped"}
                 </span>
               )}
               <div
@@ -968,6 +1075,7 @@ export default function App() {
             className="desktop-tabs"
             style={{
               display: "flex",
+              gap: 4,
               borderBottom: "1px solid var(--cream-border)",
               padding: "0 24px",
               overflowX: "auto",
@@ -994,20 +1102,21 @@ export default function App() {
                 }}
                 style={{
                   fontFamily: "var(--font-body)",
-                  fontSize: "calc(13px * var(--scale, 1))",
-                  padding: "10px 14px",
+                  fontSize: "calc(12px * var(--scale, 1))",
+                  padding: "12px 18px",
                   background: "none",
                   border: "none",
                   whiteSpace: "nowrap",
                   borderBottom:
                     activeTab === tab
-                      ? "2px solid var(--ink)"
+                      ? "2px solid var(--accent)"
                       : "2px solid transparent",
                   color: activeTab === tab ? "var(--ink)" : "var(--ink-faint)",
                   cursor: "pointer",
-                  fontWeight: activeTab === tab ? 500 : 400,
-                  transition: "color 0.15s",
-                  textTransform: "capitalize",
+                  fontWeight: 600,
+                  letterSpacing: "0.08em",
+                  transition: "color 0.2s ease, border-color 0.2s ease",
+                  textTransform: "uppercase",
                 }}
               >
                 {tab}
@@ -1043,11 +1152,15 @@ export default function App() {
             cycleLength={cycleLength}
             studyDays={studyDays}
             onNavigateToPractice={() => switchTab("practice")}
+            onNavigateToChecklist={() => {
+              setViewDate(new Date());
+              switchTab("checklist");
+            }}
           />
         )}
         {activeTab === "practice" && (
           <MockExam
-            isRestDay={restDay}
+            isRestDay={isRestDay(today, studyDays) || isSkipped(today)}
             onExamActiveChange={setIsMockExamActive}
           />
         )}
@@ -1109,6 +1222,110 @@ export default function App() {
               </div>
             )}
             <>
+              {canSkipView && (
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "flex-end",
+                    marginBottom: 12,
+                  }}
+                >
+                  <button
+                    className="dx-link-btn"
+                    onClick={() => toggleSkip(viewDate)}
+                  >
+                    {viewSkipped ? "Undo skip" : "Skip this day"}
+                  </button>
+                </div>
+              )}
+              {viewSkipped && (
+                <div
+                  className="dash-focus-callout"
+                  style={{ marginBottom: 16 }}
+                >
+                  <strong>Day skipped.</strong> It's excused, so it won't break
+                  your streak or count against your completion rate.
+                </div>
+              )}
+
+              {(openList.length > 0 || missedList.length > 0) && (
+                <div className="dx-panel" style={{ marginBottom: 20 }}>
+                  <div className="dx-section-head" style={{ marginBottom: 8 }}>
+                    <div className="sinag-section-label">
+                      Catch up · past 7 days
+                    </div>
+                  </div>
+
+                  {openList.length > 0 && (
+                    <>
+                      <div className="dx-catch-sub">
+                        <span>Unfinished tasks</span>
+                        {openList.length > 1 && (
+                          <button
+                            className="dx-link-btn"
+                            onClick={() => moveToToday(openList)}
+                          >
+                            Move all to today
+                          </button>
+                        )}
+                      </div>
+                      {openList.map((o) => (
+                        <div key={o.task.id} className="dx-catch-row">
+                          <div className="dx-catch-main">
+                            <div className="dx-catch-label">{o.task.label}</div>
+                            <div className="dx-catch-meta">
+                              {fmtShort(new Date(o.date + "T00:00:00"))}
+                            </div>
+                          </div>
+                          <button
+                            className="dash-btn-ghost dx-catch-btn"
+                            onClick={() => moveToToday([o])}
+                          >
+                            Move to today
+                          </button>
+                        </div>
+                      ))}
+                    </>
+                  )}
+
+                  {missedList.length > 0 && (
+                    <>
+                      <div
+                        className="dx-catch-sub"
+                        style={{ marginTop: openList.length > 0 ? 16 : 0 }}
+                      >
+                        <span>No exam or quiz logged</span>
+                      </div>
+                      {missedList.map((d) => (
+                        <div key={d.toISOString()} className="dx-catch-row">
+                          <div className="dx-catch-main">
+                            <div className="dx-catch-label">{fmtShort(d)}</div>
+                            <div className="dx-catch-meta">
+                              {
+                                getSubjectForDate(
+                                  d,
+                                  startDateStr,
+                                  subjects,
+                                  cycleLength,
+                                  studyDays,
+                                ).short
+                              }
+                            </div>
+                          </div>
+                          <button
+                            className="dash-btn-ghost dx-catch-btn"
+                            title="Mark as skipped so it doesn't break your streak"
+                            onClick={() => toggleSkip(d)}
+                          >
+                            Excuse
+                          </button>
+                        </div>
+                      ))}
+                    </>
+                  )}
+                </div>
+              )}
+
               {allItems.length > 0 && (
                 <div style={{ marginBottom: 20 }}>
                   <div
@@ -1404,6 +1621,7 @@ export default function App() {
                     }}
                   >
                     <input
+                      className="sinag-input"
                       autoFocus
                       value={newTaskLabel}
                       onChange={(e) => setNewTaskLabel(e.target.value)}
@@ -1415,11 +1633,12 @@ export default function App() {
                       placeholder="Task description... (required)"
                       style={{
                         width: "100%",
-                        padding: "8px 12px",
+                        padding: "8px 2px",
                         fontSize: "calc(13px * var(--scale, 1))",
-                        border: "1px solid var(--cream-border)",
-                        borderRadius: "var(--radius-sm)",
-                        background: "var(--cream)",
+                        border: "none",
+                        borderBottom: "1px solid var(--cream-border)",
+                        borderRadius: 0,
+                        background: "transparent",
                         color: "var(--ink)",
                         fontFamily: "var(--font-body)",
                         outline: "none",
@@ -1427,6 +1646,7 @@ export default function App() {
                     />
                     <div style={{ display: "flex", gap: 8 }}>
                       <input
+                        className="sinag-input"
                         value={newTaskTime}
                         onChange={(e) => setNewTaskTime(e.target.value)}
                         onKeyDown={(e) => {
@@ -1437,17 +1657,19 @@ export default function App() {
                         placeholder="Time (e.g. 5:30 AM)"
                         style={{
                           flex: 1,
-                          padding: "8px 12px",
+                          padding: "8px 2px",
                           fontSize: "calc(13px * var(--scale, 1))",
-                          border: "1px solid var(--cream-border)",
-                          borderRadius: "var(--radius-sm)",
-                          background: "var(--cream)",
+                          border: "none",
+                          borderBottom: "1px solid var(--cream-border)",
+                          borderRadius: 0,
+                          background: "transparent",
                           color: "var(--ink)",
                           fontFamily: "var(--font-body)",
                           outline: "none",
                         }}
                       />
                       <input
+                        className="sinag-input"
                         value={newTaskNote}
                         onChange={(e) => setNewTaskNote(e.target.value)}
                         onKeyDown={(e) => {
@@ -1458,11 +1680,12 @@ export default function App() {
                         placeholder="Subtitle/Note"
                         style={{
                           flex: 2,
-                          padding: "8px 12px",
+                          padding: "8px 2px",
                           fontSize: "calc(13px * var(--scale, 1))",
-                          border: "1px solid var(--cream-border)",
-                          borderRadius: "var(--radius-sm)",
-                          background: "var(--cream)",
+                          border: "none",
+                          borderBottom: "1px solid var(--cream-border)",
+                          borderRadius: 0,
+                          background: "transparent",
                           color: "var(--ink)",
                           fontFamily: "var(--font-body)",
                           outline: "none",
@@ -1582,11 +1805,8 @@ export default function App() {
               Tap a date to edit it. Changes reflect everywhere in the app.
             </div>
             {milestones.map((m) => {
-              const isDateRange =
-                m.dateStr.includes("-") && isNaN(Date.parse(m.dateStr));
-              const date = isDateRange ? new Date() : new Date(m.dateStr);
-              const days = isDateRange ? 0 : getDaysUntil(date);
-              const editing = editingMilestone === m.id;
+              const st = milestoneStatus(m);
+              const muted = st.state === "done";
               return (
                 <div
                   key={m.id}
@@ -1612,75 +1832,37 @@ export default function App() {
                     >
                       {m.label}
                     </div>
-                    {editing ? (
-                      <input
-                        type={isDateRange ? "text" : "date"}
-                        defaultValue={m.dateStr}
-                        autoFocus
-                        onBlur={(e) =>
-                          updateMilestoneDate(m.id, e.target.value)
-                        }
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter")
-                            updateMilestoneDate(
-                              m.id,
-                              (e.target as HTMLInputElement).value,
-                            );
-                          if (e.key === "Escape") setEditingMilestone(null);
-                        }}
+                    <button
+                      onClick={() => setEditingMilestone(m.id)}
+                      style={{
+                        fontSize: "calc(12px * var(--scale, 1))",
+                        color:
+                          st.state === "unset"
+                            ? "var(--accent)"
+                            : "var(--ink-muted)",
+                        cursor: "pointer",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                        background: "none",
+                        border: "none",
+                        padding: 0,
+                        fontFamily: "var(--font-body)",
+                      }}
+                    >
+                      {formatMilestoneDate(m)}
+                      <span
                         style={{
-                          fontSize: "calc(12px * var(--scale, 1))",
-                          padding: "4px 8px",
-                          border: "1px solid var(--accent-light)",
-                          borderRadius: "var(--radius-sm)",
-                          background: "var(--cream-dark)",
-                          color: "var(--ink)",
-                          fontFamily: "var(--font-body)",
-                          outline: "none",
-                          width: isDateRange ? "150px" : "auto",
-                        }}
-                      />
-                    ) : (
-                      <div
-                        onClick={() => setEditingMilestone(m.id)}
-                        style={{
-                          fontSize: "calc(11px * var(--scale, 1))",
-                          color: "var(--ink-faint)",
-                          cursor: "pointer",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 4,
+                          fontSize: "calc(10px * var(--scale, 1))",
+                          color: "var(--accent)",
+                          letterSpacing: "0.06em",
+                          textTransform: "uppercase",
+                          fontWeight: 600,
                         }}
                       >
-                        {isDateRange
-                          ? m.dateStr
-                          : date.toLocaleDateString("en-PH", {
-                              month: "long",
-                              day: "numeric",
-                              year: "numeric",
-                            })}
-                        <span
-                          style={{
-                            fontSize: "calc(10px * var(--scale, 1))",
-                            color: "var(--accent)",
-                            opacity: 0.7,
-                          }}
-                        >
-                          edit
-                        </span>
-                      </div>
-                    )}
-                    {m.id === "registration" && !editing && (
-                      <div
-                        style={{
-                          fontSize: "calc(11px * var(--scale, 1))",
-                          color: "var(--ink-faint)",
-                          marginTop: 4,
-                        }}
-                      >
-                        Remember to register
-                      </div>
-                    )}
+                        edit
+                      </span>
+                    </button>
                   </div>
                   <div
                     style={{
@@ -1688,26 +1870,18 @@ export default function App() {
                       fontWeight: 500,
                       padding: "4px 12px",
                       borderRadius: "var(--radius-sm)",
-                      background: isDateRange
-                        ? m.bg
-                        : days < 0
+                      background:
+                        muted || st.state === "unset"
                           ? "var(--cream-dark)"
                           : m.bg,
-                      color: isDateRange
-                        ? m.color
-                        : days < 0
+                      color:
+                        muted || st.state === "unset"
                           ? "var(--ink-faint)"
                           : m.color,
                       flexShrink: 0,
                     }}
                   >
-                    {isDateRange
-                      ? "Ongoing"
-                      : days < 0
-                        ? "Done"
-                        : days === 0
-                          ? "Today"
-                          : `${days}d`}
+                    {st.label}
                   </div>
                 </div>
               );
@@ -1737,7 +1911,7 @@ export default function App() {
                   color: "var(--accent)",
                 }}
               >
-                {getDaysUntil(examDate)}
+                {Math.max(0, getDaysUntil(examDate))}
               </div>
               <div
                 style={{
@@ -1746,18 +1920,14 @@ export default function App() {
                   marginTop: 2,
                 }}
               >
-                {examDate.toLocaleDateString("en-PH", {
-                  month: "long",
-                  day: "numeric",
-                  year: "numeric",
-                })}{" "}
-                · Get that License.
+                {formatMilestoneDate(examMs)} · Get that License.
               </div>
             </div>
             <button
               onClick={() => {
-                saveMilestones(DEFAULT_MILESTONES);
-                setMilestones(DEFAULT_MILESTONES);
+                const ms = buildDefaultMilestones(examDate.getFullYear());
+                saveMilestones(ms);
+                setMilestones(ms);
               }}
               style={{
                 padding: "8px 0",
@@ -1773,6 +1943,14 @@ export default function App() {
               Reset to defaults
             </button>
           </div>
+        )}
+
+        {editingMilestone && (
+          <MilestoneModal
+            milestone={milestones.find((m) => m.id === editingMilestone)!}
+            onClose={() => setEditingMilestone(null)}
+            onSave={(d, e) => updateMilestoneDate(editingMilestone, d, e)}
+          />
         )}
 
         {/* subjects */}
@@ -1855,8 +2033,8 @@ export default function App() {
                         marginLeft: "auto",
                         fontSize: "calc(10px * var(--scale, 1))",
                         padding: "2px 8px",
-                        background: "var(--accent)",
-                        color: "white",
+                        background: "var(--ink)",
+                        color: "var(--cream)",
                         borderRadius: 3,
                         fontWeight: 500,
                       }}

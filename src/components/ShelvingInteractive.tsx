@@ -218,14 +218,14 @@ export const ShelvingInteractive: React.FC<ShelvingInteractiveProps> = ({
             transform: "translate(-50%, -50%)",
             pointerEvents: "none",
             zIndex: 1000,
-            padding: "14px 16px",
-            background: "var(--cream)",
+            padding: "16px",
+            background: "var(--accent-bg)",
             border: "1px solid var(--accent)",
-            borderRadius: "var(--radius)",
+            borderRadius: 10,
+            boxShadow: "0 4px 14px rgba(0,0,0,0.12)",
             color: "var(--ink)",
             fontSize: "calc(16px * var(--scale, 1))",
             fontFamily: "var(--font-body)",
-            boxShadow: "0 8px 16px rgba(0,0,0,0.1)",
             opacity: 0.9,
           }}
         >
@@ -240,7 +240,7 @@ export const ShelvingInteractive: React.FC<ShelvingInteractiveProps> = ({
           minHeight: "180px",
           background: "var(--cream)",
           border: "2px dashed var(--cream-border)",
-          borderRadius: "var(--radius)",
+          borderRadius: 10,
           padding: "16px",
           display: "flex",
           flexDirection: "column",
@@ -274,7 +274,7 @@ export const ShelvingInteractive: React.FC<ShelvingInteractiveProps> = ({
                   style={{
                     height: "48px",
                     background: "rgba(0,0,0,0.03)",
-                    borderRadius: "var(--radius)",
+                    borderRadius: 10,
                     border: "2px dashed var(--accent)",
                     margin: "4px 0",
                   }}
@@ -287,7 +287,7 @@ export const ShelvingInteractive: React.FC<ShelvingInteractiveProps> = ({
                 onPointerUp={(e) => handlePointerUp(e, item)}
                 onPointerCancel={(e) => handlePointerUp(e, item)}
                 style={{
-                  padding: "14px 16px",
+                  padding: "16px",
                   background:
                     hasSubmitted &&
                     userSubmission &&
@@ -299,7 +299,7 @@ export const ShelvingInteractive: React.FC<ShelvingInteractiveProps> = ({
                             originalItems.indexOf(item) &&
                           showCorrectAnswerOnFail
                         ? "var(--red-bg)"
-                        : "var(--cream)",
+                        : "var(--cream-dark)",
                   border:
                     hasSubmitted &&
                     userSubmission &&
@@ -312,7 +312,7 @@ export const ShelvingInteractive: React.FC<ShelvingInteractiveProps> = ({
                           showCorrectAnswerOnFail
                         ? "1px solid var(--red)"
                         : "1px solid var(--cream-border)",
-                  borderRadius: "var(--radius)",
+                  borderRadius: 10,
                   color:
                     hasSubmitted &&
                     userSubmission &&
@@ -333,7 +333,6 @@ export const ShelvingInteractive: React.FC<ShelvingInteractiveProps> = ({
                       ? "grabbing"
                       : "grab",
                   opacity: isDraggingThis ? 0.3 : 1,
-                  boxShadow: "0 2px 4px rgba(0,0,0,0.02)",
                   transition: isDraggingThis ? "none" : "all 0.15s ease",
                   userSelect: "none",
                 }}
@@ -348,7 +347,7 @@ export const ShelvingInteractive: React.FC<ShelvingInteractiveProps> = ({
             style={{
               height: "48px",
               background: "rgba(0,0,0,0.03)",
-              borderRadius: "var(--radius)",
+              borderRadius: 10,
               border: "2px dashed var(--accent)",
               margin: "4px 0",
             }}
@@ -360,8 +359,9 @@ export const ShelvingInteractive: React.FC<ShelvingInteractiveProps> = ({
       <div
         style={{
           minHeight: "100px",
-          background: "var(--cream-dark)",
-          borderRadius: "var(--radius)",
+          background: "var(--cream)",
+          border: "1px solid var(--cream-border)",
+          borderRadius: 10,
           padding: "16px",
           display: "flex",
           flexWrap: "wrap",
@@ -380,18 +380,17 @@ export const ShelvingInteractive: React.FC<ShelvingInteractiveProps> = ({
               onPointerCancel={(e) => handlePointerUp(e, item)}
               style={{
                 padding: "12px 16px",
-                background: "var(--cream)",
+                background: "var(--cream-dark)",
                 border: "1px solid var(--cream-border)",
-                borderRadius: "var(--radius)",
+                borderRadius: 10,
                 color: "var(--ink)",
-                fontSize: "calc(15px * var(--scale, 1))",
+                fontSize: "calc(16px * var(--scale, 1))",
                 fontFamily: "var(--font-body)",
                 cursor: hasSubmitted
                   ? "default"
                   : isDraggingThis
                     ? "grabbing"
                     : "grab",
-                boxShadow: "0 1px 3px rgba(0,0,0,0.05)",
                 userSelect: "none",
                 opacity: isDraggingThis ? 0.3 : 1,
                 touchAction: "none",
@@ -433,8 +432,8 @@ export const ShelvingInteractive: React.FC<ShelvingInteractiveProps> = ({
                 padding: "10px 0",
                 fontSize: "calc(16px * var(--scale, 1))",
                 fontWeight: 500,
-                background: "var(--accent)",
-                color: "white",
+                background: "var(--ink)",
+                color: "var(--cream)",
                 border: "none",
                 borderRadius: "var(--radius-sm)",
                 cursor: "pointer",
@@ -450,7 +449,7 @@ export const ShelvingInteractive: React.FC<ShelvingInteractiveProps> = ({
           onClick={handleConfirm}
           disabled={canvas.length !== items.length}
           style={{
-            padding: "16px",
+            padding: "13px",
             background:
               canvas.length === items.length
                 ? "var(--accent)"
@@ -459,12 +458,15 @@ export const ShelvingInteractive: React.FC<ShelvingInteractiveProps> = ({
               canvas.length === items.length
                 ? "var(--cream)"
                 : "var(--ink-faint)",
-            border: "none",
-            borderRadius: "var(--radius)",
+            border:
+              canvas.length === items.length
+                ? "1px solid var(--accent-light)"
+                : "1px solid var(--cream-border)",
+            borderRadius: 6,
             fontSize: "calc(16px * var(--scale, 1))",
             fontWeight: 500,
             fontFamily: "var(--font-body)",
-            cursor: canvas.length === items.length ? "pointer" : "default",
+            cursor: canvas.length === items.length ? "pointer" : "not-allowed",
             transition: "all 0.2s",
           }}
         >

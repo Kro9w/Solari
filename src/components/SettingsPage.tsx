@@ -2,6 +2,15 @@ import React, { useState } from "react";
 import packageJson from "../../package.json";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
+import { ModalShell, ModalButton } from "./QuestionUI";
+import { TrackingExplainer } from "./TrackingExplainer";
+import {
+  collectBackup,
+  parseBackup,
+  applyBackup,
+  type BackupSummary,
+} from "../utils/backup";
+import { storageUsageBytes } from "../utils/storage";
 
 export const SettingsPage: React.FC<{
   updateAvailable: boolean;
@@ -34,6 +43,99 @@ export const SettingsPage: React.FC<{
 }) => {
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
   const [updateMessage, setUpdateMessage] = useState<string | null>(null);
+
+  // ── backup / restore
+  const [dataMessage, setDataMessage] = useState<{
+    kind: "success" | "error";
+    text: string;
+  } | null>(null);
+  const [pendingImport, setPendingImport] = useState<{
+    data: Record<string, string>;
+    summary: BackupSummary;
+  } | null>(null);
+  const [usageBytes, setUsageBytes] = useState(() => storageUsageBytes());
+  const [showTracking, setShowTracking] = useState(false);
+
+  async function exportData(): Promise<boolean> {
+    const jsonString = JSON.stringify(
+      collectBackup(packageJson.version),
+      null,
+      2,
+    );
+    const defaultFilename = `solari-data-${new Date().toISOString().split("T")[0]}.json`;
+    try {
+      // @ts-ignore
+      if (window.__TAURI_INTERNALS__) {
+        const filePath = await save({
+          defaultPath: defaultFilename,
+          filters: [{ name: "JSON", extensions: ["json"] }],
+        });
+        if (!filePath) return false; // cancelled
+        await writeTextFile(filePath, jsonString);
+      } else {
+        const blob = new Blob([jsonString], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = defaultFilename;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+      setDataMessage({ kind: "success", text: "Backup exported." });
+      return true;
+    } catch (e) {
+      console.error("Failed to export data:", e);
+      setDataMessage({
+        kind: "error",
+        text: "Couldn't export your data. Please try again.",
+      });
+      return false;
+    }
+  }
+
+  function chooseImportFile() {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".json";
+    input.onchange = (e) => {
+      const file = (e.target as HTMLInputElement).files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = (re) => {
+        // Nothing is touched yet: validate first, then ask for confirmation.
+        const parsed = parseBackup(String(re.target?.result ?? ""));
+        if (!parsed.ok) {
+          setDataMessage({ kind: "error", text: parsed.error });
+          return;
+        }
+        setDataMessage(null);
+        setPendingImport({ data: parsed.data, summary: parsed.summary });
+      };
+      reader.onerror = () =>
+        setDataMessage({ kind: "error", text: "Couldn't read that file." });
+      reader.readAsText(file);
+    };
+    input.click();
+  }
+
+  function confirmImport() {
+    if (!pendingImport) return;
+    const result = applyBackup(pendingImport.data);
+    setPendingImport(null);
+    if (result.ok) {
+      window.location.reload();
+    } else {
+      setDataMessage({
+        kind: "error",
+        text: result.error ?? "Import failed.",
+      });
+      setUsageBytes(storageUsageBytes());
+    }
+  }
+
+  const usageMB = usageBytes / (1024 * 1024);
+  // most webviews cap local storage at about 5 MB
+  const usageHigh = usageMB >= 4;
 
   const handleManualCheck = async () => {
     if (updateAvailable) {
@@ -92,7 +194,8 @@ export const SettingsPage: React.FC<{
       <h2
         style={{
           fontFamily: "var(--font-display)",
-          fontSize: "calc(24px * var(--scale, 1))",
+          fontSize: "calc(34px * var(--scale, 1))",
+          lineHeight: 1.1,
           color: "var(--ink)",
         }}
       >
@@ -305,6 +408,52 @@ export const SettingsPage: React.FC<{
         </div>
       </div>
 
+      {/* How tracking works */}
+      <div
+        style={{
+          padding: "16px",
+          background: "var(--cream-dark)",
+          borderRadius: "var(--radius)",
+        }}
+      >
+        <div
+          style={{
+            fontSize: "calc(14px * var(--scale, 1))",
+            fontWeight: 500,
+            color: "var(--ink)",
+            marginBottom: 4,
+          }}
+        >
+          How progress is tracked
+        </div>
+        <div
+          style={{
+            fontSize: "calc(12px * var(--scale, 1))",
+            color: "var(--ink-muted)",
+            marginBottom: 12,
+          }}
+        >
+          What counts as a done day, and how completion, streak, scores and
+          subjects are worked out.
+        </div>
+        <button
+          onClick={() => setShowTracking(true)}
+          style={{
+            width: "100%",
+            padding: "10px",
+            fontSize: "calc(14px * var(--scale, 1))",
+            borderRadius: "var(--radius-sm)",
+            border: "1px solid var(--cream-border)",
+            background: "var(--cream)",
+            color: "var(--ink)",
+            cursor: "pointer",
+            fontFamily: "var(--font-body)",
+          }}
+        >
+          Show me
+        </button>
+      </div>
+
       {/* App Data Transfer */}
       <div
         style={{
@@ -333,47 +482,18 @@ export const SettingsPage: React.FC<{
           Export or import your saved exams, progress, and settings to transfer
           devices.
         </div>
+        {dataMessage && (
+          <div
+            className={`dash-banner ${dataMessage.kind === "error" ? "dash-banner-error" : "dash-banner-success"}`}
+            role="status"
+            style={{ marginBottom: 12 }}
+          >
+            {dataMessage.text}
+          </div>
+        )}
         <div style={{ display: "flex", gap: 12 }}>
           <button
-            onClick={async () => {
-              const data: Record<string, string> = {};
-              for (let i = 0; i < localStorage.length; i++) {
-                const key = localStorage.key(i);
-                if (key) {
-                  data[key] = localStorage.getItem(key) || "";
-                }
-              }
-
-              const jsonString = JSON.stringify(data, null, 2);
-              const defaultFilename = `solari-data-${new Date().toISOString().split("T")[0]}.json`;
-
-              // Check if running inside Tauri
-              // @ts-ignore
-              if (window.__TAURI_INTERNALS__) {
-                try {
-                  const filePath = await save({
-                    defaultPath: defaultFilename,
-                    filters: [{ name: "JSON", extensions: ["json"] }],
-                  });
-                  if (filePath) {
-                    await writeTextFile(filePath, jsonString);
-                  }
-                } catch (e) {
-                  console.error("Failed to save via Tauri dialog:", e);
-                }
-              } else {
-                // Fallback for standard browser
-                const blob = new Blob([jsonString], {
-                  type: "application/json",
-                });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement("a");
-                a.href = url;
-                a.download = defaultFilename;
-                a.click();
-                URL.revokeObjectURL(url);
-              }
-            }}
+            onClick={exportData}
             style={{
               flex: 1,
               padding: "10px",
@@ -388,34 +508,8 @@ export const SettingsPage: React.FC<{
           >
             Export Data
           </button>
-
           <button
-            onClick={() => {
-              const input = document.createElement("input");
-              input.type = "file";
-              input.accept = ".json";
-              input.onchange = (e) => {
-                const file = (e.target as HTMLInputElement).files?.[0];
-                if (!file) return;
-                const reader = new FileReader();
-                reader.onload = (re) => {
-                  try {
-                    const json = JSON.parse(re.target?.result as string);
-                    if (typeof json === "object" && json !== null) {
-                      localStorage.clear();
-                      for (const [key, value] of Object.entries(json)) {
-                        localStorage.setItem(key, String(value));
-                      }
-                      window.location.reload();
-                    }
-                  } catch (err) {
-                    alert("Failed to import app data. Invalid JSON file.");
-                  }
-                };
-                reader.readAsText(file);
-              };
-              input.click();
-            }}
+            onClick={chooseImportFile}
             style={{
               flex: 1,
               padding: "10px",
@@ -431,7 +525,67 @@ export const SettingsPage: React.FC<{
             Import Data
           </button>
         </div>
+        <div
+          style={{
+            marginTop: 12,
+            fontSize: "calc(12px * var(--scale, 1))",
+            color: usageHigh ? "var(--red)" : "var(--ink-faint)",
+          }}
+        >
+          Stored on this device:{" "}
+          {usageMB < 0.1 ? "under 0.1" : usageMB.toFixed(1)} MB
+          {usageHigh &&
+            " — getting full. Export a backup, then delete old exams you no longer need."}
+        </div>
       </div>
+
+      {showTracking && (
+        <ModalShell
+          title="How progress is tracked"
+          maxWidth={460}
+          scroll
+          onClose={() => setShowTracking(false)}
+        >
+          <TrackingExplainer />
+        </ModalShell>
+      )}
+
+      {pendingImport && (
+        <ModalShell
+          title="Replace your data?"
+          maxWidth={420}
+          onClose={() => setPendingImport(null)}
+          footer={
+            <>
+              <ModalButton onClick={() => setPendingImport(null)}>
+                Cancel
+              </ModalButton>
+              <ModalButton onClick={exportData}>
+                Back up current first
+              </ModalButton>
+              <ModalButton kind="danger" onClick={confirmImport}>
+                Replace data
+              </ModalButton>
+            </>
+          }
+        >
+          <p style={{ margin: "0 0 12px" }}>
+            Backup of{" "}
+            <strong>{pendingImport.summary.name ?? "unknown user"}</strong>
+            {" · "}
+            {pendingImport.summary.examCount} saved exam
+            {pendingImport.summary.examCount === 1 ? "" : "s"}
+            {pendingImport.summary.exportedAt &&
+              ` · exported ${new Date(pendingImport.summary.exportedAt).toLocaleDateString("en-PH", { month: "short", day: "numeric", year: "numeric" })}`}
+            .
+          </p>
+          <p style={{ margin: 0 }}>
+            Importing <strong>replaces everything</strong> currently in Solari
+            on this device: progress, saved exams, and settings. This can’t be
+            undone, so back up your current data first if you might need it.
+          </p>
+        </ModalShell>
+      )}
 
       {/* App Info & Updates */}
       <div

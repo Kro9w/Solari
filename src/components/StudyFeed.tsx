@@ -3,6 +3,7 @@ import { generateQuestion, StudyQuestion } from "./StudyGenerator";
 import { BookOpen, X } from "lucide-react";
 import { loadJSON, saveJSON } from "../utils/storage";
 import { ShelvingInteractive } from "./ShelvingInteractive";
+import { OptionCard, Explanation, type OptionState } from "./QuestionUI";
 
 const COMPLIMENTS = [
   "Nice!",
@@ -439,7 +440,7 @@ const StudyItem: React.FC<StudyItemProps> = ({
           padding: "24px",
           position: "relative",
           background: "var(--cream)",
-          borderRadius: "24px",
+          borderRadius: 14,
           boxShadow: isActive
             ? streakColor
               ? `0 10px 50px ${streakColor}40`
@@ -505,8 +506,10 @@ const StudyItem: React.FC<StudyItemProps> = ({
             <BookOpen size={16} />
             <span
               style={{
-                fontSize: "calc(13px * var(--scale, 1))",
-                fontWeight: 500,
+                fontSize: "calc(11px * var(--scale, 1))",
+                fontWeight: 600,
+                letterSpacing: "0.14em",
+                textTransform: "uppercase",
               }}
             >
               {isShelving
@@ -527,12 +530,16 @@ const StudyItem: React.FC<StudyItemProps> = ({
               fontSize:
                 isClassification || isShelving
                   ? "calc(24px * var(--scale, 1))"
-                  : "calc(20px * var(--scale, 1))",
-              fontFamily: "var(--font-display)",
+                  : "calc(18px * var(--scale, 1))",
+              fontFamily:
+                isClassification || isShelving
+                  ? "var(--font-display)"
+                  : "var(--font-body)",
               color: "var(--ink)",
               textAlign: isClassification || isShelving ? "center" : "left",
-              marginBottom: 32,
-              lineHeight: 1.3,
+              marginBottom: 24,
+              lineHeight: isClassification || isShelving ? 1.3 : 1.5,
+              whiteSpace: "pre-wrap",
             }}
           >
             {question.stem}
@@ -570,53 +577,24 @@ const StudyItem: React.FC<StudyItemProps> = ({
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               {question.options.map((opt: any) => {
                 const isSelected = selectedLetter === opt.letter;
-                const isActualCorrect = opt.correct;
-
-                let bg = "var(--cream-dark)";
-                let border = "1px solid var(--cream-border)";
-                let color = "var(--ink)";
-
-                if (selectedLetter) {
-                  if (isActualCorrect) {
-                    bg = "var(--green-bg)";
-                    border = "1px solid var(--green)";
-                    color = "var(--green)";
-                  } else if (isSelected && !isActualCorrect) {
-                    bg = "var(--red-bg)";
-                    border = "1px solid var(--red)";
-                    color = "var(--red)";
-                  } else {
-                    color = "var(--ink-faint)";
-                  }
-                }
-
+                const state: OptionState = selectedLetter
+                  ? opt.correct
+                    ? "correct"
+                    : isSelected
+                      ? "wrong"
+                      : "dim"
+                  : "idle";
                 return (
-                  <button
+                  <OptionCard
                     key={opt.letter}
-                    onClick={() => handleSelect(opt.letter)}
+                    letter={opt.letter}
+                    text={opt.text}
+                    state={state}
                     disabled={!!selectedLetter}
-                    style={{
-                      padding: "16px",
-                      borderRadius: "var(--radius)",
-                      background: bg,
-                      border: border,
-                      color: color,
-                      fontSize: isClassification
-                        ? "calc(18px * var(--scale, 1))"
-                        : "calc(16px * var(--scale, 1))",
-                      textAlign: isClassification ? "center" : "left",
-                      cursor: selectedLetter ? "default" : "pointer",
-                      transition: "all 0.2s",
-                      fontFamily: "var(--font-body)",
-                    }}
-                  >
-                    {!isClassification && (
-                      <span style={{ fontWeight: 500, marginRight: 8 }}>
-                        {opt.letter}.
-                      </span>
-                    )}
-                    {opt.text}
-                  </button>
+                    onClick={() => handleSelect(opt.letter)}
+                    center={isClassification}
+                    large={isClassification}
+                  />
                 );
               })}
             </div>
@@ -627,35 +605,11 @@ const StudyItem: React.FC<StudyItemProps> = ({
             !isCorrect &&
             question.explanation &&
             !isShelving && (
-              <div
-                style={{
-                  marginTop: 24,
-                  padding: "16px",
-                  background: "var(--accent-bg)",
-                  borderRadius: "var(--radius)",
-                  borderLeft: "3px solid var(--accent)",
-                  animation: "fadeIn 0.3s ease-out",
-                }}
+              <Explanation
+                style={{ marginTop: 24, animation: "fadeIn 0.3s ease-out" }}
               >
-                <div
-                  style={{
-                    fontSize: "calc(12px * var(--scale, 1))",
-                    color: "var(--ink-muted)",
-                    marginBottom: 4,
-                    fontWeight: 500,
-                  }}
-                >
-                  Explanation
-                </div>
-                <div
-                  style={{
-                    fontSize: "calc(14px * var(--scale, 1))",
-                    color: "var(--ink)",
-                  }}
-                >
-                  {question.explanation}
-                </div>
-              </div>
+                {question.explanation}
+              </Explanation>
             )}
         </div>
       </div>

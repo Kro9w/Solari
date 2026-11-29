@@ -33,7 +33,7 @@ export const MoreSheet: React.FC<MoreSheetProps> = ({
           <h2
             style={{
               fontFamily: "var(--font-display)",
-              fontSize: "calc(24px * var(--scale, 1))",
+              fontSize: "calc(26px * var(--scale, 1))",
               color: "var(--ink)",
             }}
           >
